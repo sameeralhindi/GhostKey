@@ -44,6 +44,11 @@
         <ScrollViewer x:Name="PART_ContentHost" VerticalAlignment="Center" Focusable="False" HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Hidden"/></Grid>
       <ControlTemplate.Triggers><Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="b" Property="BorderBrush" Value="{DynamicResource Accent}"/><Setter TargetName="b" Property="BorderThickness" Value="0,0,0,2"/></Trigger></ControlTemplate.Triggers>
     </ControlTemplate>
+    <ControlTemplate x:Key="Area" TargetType="Control">
+      <Grid><Border CornerRadius="4" Background="{DynamicResource Panel}" BorderBrush="{DynamicResource Line}" BorderThickness="1"/><Border x:Name="b" CornerRadius="4" BorderBrush="{DynamicResource Edge}" BorderThickness="0,0,0,1"/>
+        <ScrollViewer x:Name="PART_ContentHost" Margin="1" Focusable="False" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto"/></Grid>
+      <ControlTemplate.Triggers><Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="b" Property="BorderBrush" Value="{DynamicResource Accent}"/><Setter TargetName="b" Property="BorderThickness" Value="0,0,0,2"/></Trigger></ControlTemplate.Triggers>
+    </ControlTemplate>
     <Style TargetType="TextBox"><Setter Property="Template" Value="{StaticResource Field}"/><Setter Property="Height" Value="32"/><Setter Property="Padding" Value="8,0"/>
       <Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="CaretBrush" Value="{DynamicResource Ink}"/></Style>
     <Style TargetType="PasswordBox"><Setter Property="Template" Value="{StaticResource Field}"/><Setter Property="Height" Value="32"/><Setter Property="Padding" Value="8,0"/>
@@ -85,7 +90,8 @@
     <Style TargetType="ToolTip"><Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="FontSize" Value="12"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ToolTip">
       <Border CornerRadius="4" Padding="8,4" Background="{DynamicResource Panel}" BorderBrush="{DynamicResource Edge}" BorderThickness="1"><ContentPresenter/></Border></ControlTemplate></Setter.Value></Setter></Style>
     <Style TargetType="ContextMenu"><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ContextMenu">
-      <Border CornerRadius="6" Padding="4" MinWidth="170" Background="{DynamicResource Panel}" BorderBrush="{DynamicResource Edge}" BorderThickness="1"><StackPanel IsItemsHost="True"/></Border></ControlTemplate></Setter.Value></Setter></Style>
+      <Border CornerRadius="6" Padding="4" MinWidth="170" Background="{DynamicResource Panel}" BorderBrush="{DynamicResource Edge}" BorderThickness="1"><ScrollViewer MaxHeight="420" VerticalScrollBarVisibility="Auto" Focusable="False"><StackPanel IsItemsHost="True"/></ScrollViewer></Border></ControlTemplate></Setter.Value></Setter></Style>
+    <Style x:Key="{x:Static MenuItem.SeparatorStyleKey}" TargetType="Separator"><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Separator"><Border Height="1" Margin="10,4" Background="{DynamicResource Edge}" Opacity="0.4"/></ControlTemplate></Setter.Value></Setter></Style>
     <Style TargetType="MenuItem"><Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="MenuItem">
       <Border x:Name="b" CornerRadius="4" Padding="10,6" Background="Transparent"><ContentPresenter ContentSource="Header"/></Border>
       <ControlTemplate.Triggers><Trigger Property="IsHighlighted" Value="True"><Setter TargetName="b" Property="Background" Value="{DynamicResource Hover}"/></Trigger><Trigger Property="IsEnabled" Value="False"><Setter TargetName="b" Property="Opacity" Value="0.5"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter></Style>
@@ -144,23 +150,27 @@
       <Border BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1"><Grid>
         <TextBox x:Name="Search" Height="51" FontSize="16" AutomationProperties.Name="Search passwords">
           <TextBox.Template><ControlTemplate TargetType="TextBox"><Grid Background="Transparent">
-              <ScrollViewer x:Name="PART_ContentHost" Margin="46,0,48,0" VerticalAlignment="Center" Focusable="False" HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Hidden"/></Grid></ControlTemplate></TextBox.Template></TextBox>
+              <ScrollViewer x:Name="PART_ContentHost" Margin="46,0,164,0" VerticalAlignment="Center" Focusable="False" HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Hidden"/></Grid></ControlTemplate></TextBox.Template></TextBox>
         <Path Data="{StaticResource Ghost}" Fill="{DynamicResource Ink}" Stretch="Uniform" Height="20" Margin="20,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Center" IsHitTestVisible="False"/>
         <TextBlock x:Name="SearchHint" Text="Search" FontSize="16" Margin="49,0,0,1" VerticalAlignment="Center" IsHitTestVisible="False" Foreground="{DynamicResource Muted}"/>
+        <Button x:Name="ShowBtn" Height="30" Margin="0,0,44,0" Padding="8,0" HorizontalAlignment="Right" VerticalAlignment="Center" Background="Transparent" BorderThickness="0" Foreground="{DynamicResource Muted}" ToolTip="Choose what to list" AutomationProperties.Name="Choose what to list">
+          <StackPanel Orientation="Horizontal"><TextBlock x:Name="ShowText" Text="All" MaxWidth="82" TextTrimming="CharacterEllipsis"/><TextBlock Text="&#xE70D;" FontFamily="{StaticResource Icons}" FontSize="9" Margin="7,2,0,0" VerticalAlignment="Center"/></StackPanel></Button>
         <Button x:Name="HideBtn" Style="{StaticResource Icon}" Margin="0,0,8,0" HorizontalAlignment="Right" Content="&#xE8BB;" FontSize="12" ToolTip="Hide (Esc)" AutomationProperties.Name="Hide"/>
       </Grid></Border>
       <ListBox x:Name="List" Grid.Row="1" Margin="8,8,0,0" Background="Transparent" BorderThickness="0" Padding="0,0,8,0" ScrollViewer.HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="Saved passwords">
         <ListBox.ItemTemplate><DataTemplate><Grid>
-          <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="32"/></Grid.ColumnDefinitions>
+          <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="32"/></Grid.ColumnDefinitions>
+          <TextBlock x:Name="star" Grid.Column="1" Text="&#xE735;" FontFamily="{StaticResource Icons}" FontSize="11" Margin="10,0,0,0" VerticalAlignment="Center" Visibility="Collapsed" Foreground="{Binding Tag, RelativeSource={RelativeSource AncestorType=ListBoxItem}}"/>
           <TextBlock Text="{Binding Title}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-          <TextBlock Grid.Column="1" Text="{Binding User}" MaxWidth="190" Margin="16,0,4,0" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Foreground="{Binding Tag, RelativeSource={RelativeSource AncestorType=ListBoxItem}}"/>
-          <Button x:Name="pen" Grid.Column="2" Style="{StaticResource Icon}" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Opacity="0" Content="&#xE70F;" FontSize="14" ToolTip="Edit" AutomationProperties.Name="Edit" Focusable="False"/>
+          <TextBlock Grid.Column="2" Text="{Binding Detail}" MaxWidth="190" Margin="16,0,4,0" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Foreground="{Binding Tag, RelativeSource={RelativeSource AncestorType=ListBoxItem}}"/>
+          <Button x:Name="pen" Grid.Column="3" Style="{StaticResource Icon}" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Opacity="0" Content="&#xE70F;" FontSize="14" ToolTip="Edit" AutomationProperties.Name="Edit" Focusable="False"/>
         </Grid>
         <DataTemplate.Triggers>
+          <DataTrigger Binding="{Binding Favorite}" Value="True"><Setter TargetName="star" Property="Visibility" Value="Visible"/></DataTrigger>
           <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="True"><Setter TargetName="pen" Property="Opacity" Value="1"/></DataTrigger>
           <DataTrigger Binding="{Binding IsMouseOver, RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="True"><Setter TargetName="pen" Property="Opacity" Value="1"/></DataTrigger>
         </DataTemplate.Triggers></DataTemplate></ListBox.ItemTemplate>
-        <ListBox.ContextMenu><ContextMenu><MenuItem x:Name="MPass" Header="Type password"/><MenuItem x:Name="MUser" Header="Type username"/><MenuItem x:Name="MEdit" Header="Edit"/></ContextMenu></ListBox.ContextMenu>
+        <ListBox.ContextMenu><ContextMenu/></ListBox.ContextMenu><!-- filled by RowMenu() -->
       </ListBox>
       <StackPanel x:Name="Empty" Grid.Row="1" Margin="20,20,20,20">
         <TextBlock x:Name="EmptyTitle" Style="{StaticResource H}"/>
@@ -170,7 +180,7 @@
       <!-- Where the password will go: the real icon and title of the program the user came from -->
       <Border x:Name="Foot" Grid.Row="2" MinHeight="48" BorderBrush="{DynamicResource Line}" BorderThickness="0,1,0,0" Background="{DynamicResource Panel}"><DockPanel Margin="20,6,8,6">
         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,0,0">
-          <Button x:Name="AddBtn" Style="{StaticResource Icon}" Content="&#xE710;" ToolTip="Add password (Ctrl+N)" AutomationProperties.Name="Add password"/>
+          <Button x:Name="AddBtn" Style="{StaticResource Icon}" Content="&#xE710;" ToolTip="Add (Ctrl+N)" AutomationProperties.Name="Add"/>
           <Button x:Name="SettingsBtn" Style="{StaticResource Icon}" Content="&#xE713;" ToolTip="Settings" AutomationProperties.Name="Settings"/>
           <Button x:Name="LockBtn" Style="{StaticResource Icon}" Content="&#xE72E;" ToolTip="Lock now (Ctrl+L)" AutomationProperties.Name="Lock now"/>
         </StackPanel>
@@ -179,11 +189,23 @@
     </Grid>
 
     <StackPanel x:Name="EditView" Margin="20,0,20,20" Visibility="Collapsed">
-      <TextBlock Style="{StaticResource Cap}" Margin="0,4,0,4" Text="Site or app"/><TextBox x:Name="ETitle" AutomationProperties.Name="Site or app"/>
-      <TextBlock Style="{StaticResource Cap}" Text="Username or email"/><TextBox x:Name="EUser" AutomationProperties.Name="Username or email"/>
-      <TextBlock Style="{StaticResource Cap}" Text="Password"/>
-      <Grid><PasswordBox x:Name="EPw" Padding="8,0,40,0" AutomationProperties.Name="Password"/><TextBox x:Name="EPwShown" Padding="8,0,40,0" FontFamily="Consolas" Visibility="Collapsed" AutomationProperties.Name="Password, shown"/>
-        <Button x:Name="Eye" Style="{StaticResource Icon}" Width="32" Height="28" HorizontalAlignment="Right" Margin="0,0,2,0" Content="&#xE7B3;" ToolTip="Show password" AutomationProperties.Name="Show password"/></Grid>
+      <Border Style="{StaticResource Seg}" x:Name="KindRow" HorizontalAlignment="Left" Margin="0,4,0,8"><StackPanel x:Name="Kinds" Orientation="Horizontal"><RadioButton GroupName="i" Tag="" Content="Login" AutomationProperties.Name="Login"/><RadioButton GroupName="i" Tag="Card" Content="Card" AutomationProperties.Name="Card"/><RadioButton GroupName="i" Tag="Wifi" Content="Wi-Fi" AutomationProperties.Name="Wi-Fi"/><RadioButton GroupName="i" Tag="Note" Content="Note" AutomationProperties.Name="Note"/></StackPanel></Border>
+      <TextBlock x:Name="CTitle" Style="{StaticResource Cap}" Margin="0,4,0,4"/><TextBox x:Name="ETitle"/>
+      <StackPanel x:Name="UserRow"><TextBlock x:Name="CUser" Style="{StaticResource Cap}"/><TextBox x:Name="EUser"/></StackPanel>
+      <StackPanel x:Name="SecretRow"><TextBlock x:Name="CPw" Style="{StaticResource Cap}"/>
+      <Grid><PasswordBox x:Name="EPw" Padding="8,0,40,0" AutomationProperties.Name="Password"/><TextBox x:Name="EPwShown" Padding="8,0,40,0" FontFamily="Consolas" Visibility="Collapsed"/>
+        <Button x:Name="Eye" Style="{StaticResource Icon}" Width="32" Height="28" HorizontalAlignment="Right" Margin="0,0,2,0" Content="&#xE7B3;" ToolTip="Show password" AutomationProperties.Name="Show password"/></Grid></StackPanel>
+      <DockPanel x:Name="MakeRow" Margin="0,8,0,0" LastChildFill="False"><Button x:Name="MakeBtn" Content="Generate" ToolTip="Make a random password of this length"/>
+        <Border Style="{StaticResource Seg}" Margin="10,0,0,0" ToolTip="Characters"><StackPanel x:Name="Lengths" Orientation="Horizontal"><RadioButton GroupName="n" Tag="12" Content="12" AutomationProperties.Name="12 characters"/><RadioButton GroupName="n" Tag="16" Content="16" AutomationProperties.Name="16 characters"/><RadioButton GroupName="n" Tag="20" Content="20" AutomationProperties.Name="20 characters"/><RadioButton GroupName="n" Tag="32" Content="32" AutomationProperties.Name="32 characters"/></StackPanel></Border>
+        <CheckBox x:Name="Symbols" DockPanel.Dock="Right" AutomationProperties.Name="Symbols"/><TextBlock DockPanel.Dock="Right" Text="Symbols" Margin="0,0,8,0" VerticalAlignment="Center"/></DockPanel>
+      <Grid x:Name="CardRow"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="12"/><ColumnDefinition/></Grid.ColumnDefinitions>
+        <StackPanel><TextBlock Style="{StaticResource Cap}" Text="Expiry"/><TextBox x:Name="EExpiry" AutomationProperties.Name="Expiry"/></StackPanel>
+        <StackPanel Grid.Column="2"><TextBlock Style="{StaticResource Cap}" Text="Security code"/><PasswordBox x:Name="ECode" AutomationProperties.Name="Security code"/><TextBox x:Name="ECodeShown" FontFamily="Consolas" Visibility="Collapsed" AutomationProperties.Name="Security code, shown"/></StackPanel></Grid>
+      <StackPanel x:Name="NoteRow"><TextBlock Style="{StaticResource Cap}" Text="Note"/><TextBox x:Name="ENote" Template="{StaticResource Area}" Height="180" Padding="8,7" AcceptsReturn="True" TextWrapping="Wrap" AutomationProperties.Name="Note"/></StackPanel>
+      <Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <StackPanel><TextBlock Style="{StaticResource Cap}" Text="Folder, optional"/><Grid><TextBox x:Name="EFolder" Padding="8,0,40,0" AutomationProperties.Name="Folder, optional"/>
+          <Button x:Name="FolderPick" Style="{StaticResource Icon}" Width="32" Height="28" HorizontalAlignment="Right" Margin="0,0,2,0" Content="&#xE70D;" FontSize="11" ToolTip="Your folders" AutomationProperties.Name="Your folders"/></Grid></StackPanel>
+        <StackPanel Grid.Column="1" Margin="20,0,0,0"><TextBlock Style="{StaticResource Cap}" Text="Favorite"/><Grid Height="32"><CheckBox x:Name="EFav" HorizontalAlignment="Left" AutomationProperties.Name="Favorite"/></Grid></StackPanel></Grid>
       <TextBlock x:Name="EditErr" Style="{StaticResource Err}"/>
       <DockPanel LastChildFill="False"><Button x:Name="SaveBtn" DockPanel.Dock="Right" Style="{StaticResource Primary}" Content="Save"/>
         <Button x:Name="DelBtn" DockPanel.Dock="Left" Content="Delete" Foreground="{DynamicResource Bad}"/></DockPanel>
@@ -194,6 +216,8 @@
       <Grid Height="40"><TextBlock Text="Press it" VerticalAlignment="Center"/><Border Style="{StaticResource Seg}"><StackPanel x:Name="Presses" Orientation="Horizontal">
         <RadioButton GroupName="p" Tag="1" Content="Once" AutomationProperties.Name="Press once"/><RadioButton GroupName="p" Tag="2" Content="Twice" AutomationProperties.Name="Press twice"/><RadioButton GroupName="p" Tag="3" Content="3 times" AutomationProperties.Name="Press 3 times"/></StackPanel></Border></Grid>
       <TextBlock x:Name="KeyNote" FontSize="12" TextWrapping="Wrap" Foreground="{DynamicResource Muted}" Margin="0,4,0,12" AutomationProperties.LiveSetting="Polite"/>
+      <Border Style="{StaticResource Rule}"/>
+      <Grid Height="48"><TextBlock Text="A click types" VerticalAlignment="Center"/><Border Style="{StaticResource Seg}"><StackPanel x:Name="Fill" Orientation="Horizontal"><RadioButton GroupName="f" Tag="0" Content="Password" AutomationProperties.Name="A click types the password"/><RadioButton GroupName="f" Tag="1" Content="Login" AutomationProperties.Name="A click types the username and password"/><RadioButton GroupName="f" Tag="2" Content="Login + Enter" AutomationProperties.Name="A click types the username and password and presses Enter"/></StackPanel></Border></Grid>
       <Border Style="{StaticResource Rule}"/>
       <Grid Height="48"><TextBlock Text="Lock after" VerticalAlignment="Center"/><Border Style="{StaticResource Seg}"><StackPanel x:Name="LockAfter" Orientation="Horizontal">
         <RadioButton GroupName="l" Tag="5" Content="5 min" AutomationProperties.Name="Lock after 5 min"/><RadioButton GroupName="l" Tag="15" Content="15 min" AutomationProperties.Name="Lock after 15 min"/><RadioButton GroupName="l" Tag="60" Content="1 hour" AutomationProperties.Name="Lock after 1 hour"/><RadioButton GroupName="l" Tag="0" Content="Never" AutomationProperties.Name="Lock never"/></StackPanel></Border></Grid>
@@ -207,7 +231,10 @@
       <Border Style="{StaticResource Rule}"/>
       <Grid Height="48"><TextBlock Text="Master login" VerticalAlignment="Center"/><Button x:Name="MasterBtn" Content="Change" HorizontalAlignment="Right" MinWidth="80" AutomationProperties.Name="Change master login"/></Grid>
       <Border Style="{StaticResource Rule}"/>
-      <Grid Height="48"><TextBlock Text="Vault file" VerticalAlignment="Center"/><Button x:Name="FolderBtn" Content="Show" HorizontalAlignment="Right" MinWidth="80" ToolTip="Copy vault.ghost somewhere safe to back it up" AutomationProperties.Name="Show vault file"/></Grid>
+      <Grid Height="48"><TextBlock Text="Vault file" VerticalAlignment="Center"/><Button x:Name="FolderBtn" Content="Show" HorizontalAlignment="Right" MinWidth="80" ToolTip="Shows vault.ghost, the encrypted file with everything in it" AutomationProperties.Name="Show vault file"/></Grid>
+      <Border Style="{StaticResource Rule}"/>
+      <Grid Height="48"><TextBlock Text="Backups" VerticalAlignment="Center"/><Button x:Name="BackupBtn" HorizontalAlignment="Right" MinWidth="80" MaxWidth="240"/></Grid>
+      <TextBlock x:Name="BackupNote" FontSize="12" TextWrapping="Wrap" Foreground="{DynamicResource Muted}" Margin="0,0,0,10" AutomationProperties.LiveSetting="Polite"/>
       <Border Style="{StaticResource Rule}"/>
       <TextBlock x:Name="About" Margin="0,12,0,0" FontSize="12" Foreground="{DynamicResource Muted}"/>
     </StackPanel>

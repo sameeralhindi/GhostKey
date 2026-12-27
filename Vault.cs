@@ -11,9 +11,30 @@ public class Entry
 {
     public string Title { get; set; }
     public string User { get; set; }
-    public string Password { get; set; }
-    [ScriptIgnore] public string Initial { get { return string.IsNullOrEmpty(Title) ? "?" : char.IsSurrogate(Title[0]) ? Title.Substring(0, 2) : Title.Substring(0, 1).ToUpper(); } }
-    [ScriptIgnore] public string Sub { get { return string.IsNullOrEmpty(User) ? "No username" : User; } }
+    public string Password { get; set; } // a card keeps its number here
+    public string Kind { get; set; }     // "Card", "Wifi" or "Note"; anything else, and every entry from before 2026.12.27.04, is a login
+    public string Folder { get; set; }
+    public bool Favorite { get; set; }
+    public string Expiry { get; set; }
+    public string Code { get; set; }
+    public string Note { get; set; }
+    public Entry Copy() { return (Entry)MemberwiseClone(); }
+
+    /// The quiet text at the end of a row.
+    [ScriptIgnore] public string Detail
+    {
+        get
+        {
+            if (Kind == "Note") return "Note";
+            if (Kind == "Wifi") return "Wi-Fi";
+            if (Kind != "Card") return User;
+            string n = Digits;
+            return n.Length < 12 ? "Card" : "Card " + n.Substring(n.Length - 4);
+        }
+    }
+    /// The card number without the spaces people write in it; many payment pages have no room for them.
+    [ScriptIgnore] public string Digits { get { return (Password ?? "").Replace(" ", "").Replace("-", ""); } }
+    [ScriptIgnore] public string Sub { get { return (string.IsNullOrEmpty(Detail) ? "No username" : Detail) + (Favorite ? ", favorite" : ""); } }
 }
 
 // File: "GHOST1" | iterations (4) | salt (32) | iv (16) | AES-256-CBC ciphertext | HMAC-SHA256 of everything before it (32)
@@ -92,6 +113,37 @@ public class Vault
         using (var s = new FileStream(tmp, FileMode.Create, FileAccess.Write)) { s.Write(f, 0, f.Length); s.Flush(true); }
         if (File.Exists(path)) File.Replace(tmp, path, path + ".bak");
         else File.Move(tmp, path);
+    }
+
+    /// Keeps one copy per day in another folder, and the newest `keep` of them. `f` is the encrypted file as it is on disk.
+    /// The name ends with a piece of the file's salt, so a new vault or a second one never replaces another vault's copies.
+    public static void Backup(byte[] f, string folder, DateTime day, int keep)
+    {
+        string start = "GhostKey " + Environment.MachineName + " ";
+        string end = " " + BitConverter.ToString(f, Magic.Length + 4, 3).Replace("-", "") + ".ghost";
+        string path = Path.Combine(folder, start + day.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture) + end);
+        var ours = Directory.GetFiles(folder, start + "*" + end).Where(p => System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(p).Substring(start.Length), @"^\d{4}-\d\d-\d\d" + end.Replace(".", @"\.") + "$"))
+            .OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList();
+        if (ours.Count > 0 && File.ReadAllBytes(ours.Last()).SequenceEqual(f)) return;
+        using (var s = new FileStream(path + ".tmp", FileMode.Create, FileAccess.Write)) { s.Write(f, 0, f.Length); s.Flush(true); }
+        File.Delete(path);
+        File.Move(path + ".tmp", path);
+        ours.RemoveAll(p => p.Equals(path, StringComparison.OrdinalIgnoreCase));
+        foreach (var p in ours.Take(ours.Count + 1 - keep)) File.Delete(p);
+    }
+
+    /// A random password with at least one of each kind of character. Look-alikes (l I 1 O 0) are left out, for the ones that get read aloud.
+    public static string Make(int length, bool symbols)
+    {
+        var sets = new[] { "abcdefghijkmnopqrstuvwxyz", "ABCDEFGHJKLMNPQRSTUVWXYZ", "23456789", "!@#$%^&*-_=+?" }.Take(symbols ? 4 : 3).ToArray();
+        string all = string.Concat(sets);
+        int fair = 256 - 256 % all.Length; // bytes above this would favour the first characters
+        while (true)
+        {
+            string p = "";
+            while (p.Length < length) p += string.Concat(Random(64).Where(b => b < fair).Select(b => all[b % all.Length]).Take(length - p.Length));
+            if (sets.All(s => p.Any(s.Contains))) return p;
+        }
     }
 
     static byte[] Tail(byte[] f) { return f.Skip(f.Length - MacLen).ToArray(); }

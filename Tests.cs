@@ -15,7 +15,7 @@ static class Tests
         if (args.Contains("taps")) { TapTests(); Console.WriteLine("taps OK, " + n + " checks"); return; }
         string dir = Path.Combine(Path.GetTempPath(), "ghostkey-test-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
-        try { VaultTests(Path.Combine(dir, "vault.ghost")); } finally { Directory.Delete(dir, true); }
+        try { VaultTests(Path.Combine(dir, "vault.ghost")); BackupTests(Directory.CreateDirectory(Path.Combine(dir, "copies")).FullName); } finally { Directory.Delete(dir, true); }
         if (args.Length == 0) TapTests();
         Console.WriteLine("OK, " + n + " checks");
     }
@@ -63,6 +63,45 @@ static class Tests
         Ok(Vault.Open(p, "Sam", "a brand new phrase").Entries.Count == 1, "new password works");
         File.Delete(p);
         try { Vault.Create(p, "a", "b"); Ok(false, "must not start over beside a backup"); } catch (IOException) { }
+    }
+
+    static void BackupTests(string dir)
+    {
+        // An entry saved before cards and folders existed still opens as a login, and the new parts survive a round trip.
+        string p = Path.Combine(dir, "kinds.ghost");
+        var v = Vault.Create(p, "a", "b");
+        v.Save(new List<Entry> { new Entry { Title = "Old", User = "me", Password = "x" }, new Entry { Title = "Visa", Kind = "Card", Password = "4111 1111-1111 1234", Expiry = "12/29", Code = "007", Folder = "Money", Favorite = true }, new Entry { Title = "Door", Kind = "Note", Note = "one\r\ntwo" } });
+        var e = Vault.Open(p, "a", "b").Entries;
+        Ok(e[0].Kind == null && e[0].Detail == "me" && !e[0].Favorite, "a login stays a login");
+        Ok(e[1].Digits == "4111111111111234" && e[1].Detail == "Card 1234" && e[1].Code == "007" && e[1].Expiry == "12/29" && e[1].Folder == "Money" && e[1].Favorite, "card round trip");
+        Ok(e[2].Note == "one\r\ntwo" && e[2].Detail == "Note", "note round trip");
+        Ok(!Encoding.UTF8.GetString(File.ReadAllBytes(p)).Contains("4111"), "card number is encrypted");
+
+        string start = Path.Combine(dir, "GhostKey " + Environment.MachineName + " ");
+        string stranger = Path.Combine(dir, "GhostKey OTHER-PC 2020-01-01.ghost"), mine = start + "old one.ghost";
+        File.WriteAllText(stranger, "keep"); File.WriteAllText(mine, "keep");
+        var day = new DateTime(2026, 1, 1);
+        Func<byte, byte, byte[]> file = (salt, body) => { var f = new byte[60]; f[10] = salt; f[59] = body; return f; };
+        for (byte i = 0; i < 14; i++) Vault.Backup(file(1, i), dir, day.AddDays(i), 10);
+        var left = Directory.GetFiles(dir, "GhostKey " + Environment.MachineName + " 20*.ghost").OrderBy(x => x).ToArray();
+        Ok(left.Length == 10 && left[0].EndsWith("2026-01-05 010000.ghost") && File.ReadAllBytes(left[9])[59] == 13, "the newest 10 days are kept");
+        Ok(File.Exists(stranger) && File.Exists(mine), "other files in the folder are left alone");
+        Vault.Backup(file(1, 99), dir, day.AddDays(13), 10);
+        Ok(File.ReadAllBytes(left[9])[59] == 99 && File.Exists(left[0]), "a second change on one day updates that day's copy");
+        Vault.Backup(file(1, 99), dir, day.AddDays(20), 10);
+        Ok(File.Exists(left[0]) && !File.Exists(start + "2026-01-21 010000.ghost"), "no copy when nothing changed");
+        for (byte i = 0; i < 14; i++) Vault.Backup(file(2, i), dir, day.AddDays(13 + i), 10);
+        Ok(left.All(File.Exists) && File.ReadAllBytes(left[9])[59] == 99, "a new vault never replaces or pushes out the old one's copies");
+        Vault.Backup(file(1, 5), dir, day.AddDays(-30), 10);
+        Ok(File.Exists(start + "2025-12-02 010000.ghost"), "a clock set back does not delete the new copy");
+        try { Vault.Backup(file(1, 1), Path.Combine(dir, "gone"), day, 10); Ok(false, "missing folder"); } catch (DirectoryNotFoundException) { }
+
+        var made = Enumerable.Range(0, 3000).Select(i => Vault.Make(12, true)).ToList();
+        Ok(made.All(m => m.Length == 12 && m.Any(char.IsLower) && m.Any(char.IsUpper) && m.Any(char.IsDigit) && m.Any(c => !char.IsLetterOrDigit(c))), "every generated password has all four kinds");
+        Ok(made.Distinct().Count() == 3000 && !made.Any(m => m.IndexOfAny("lI1O0".ToCharArray()) >= 0), "generated passwords differ and have no look-alikes");
+        Ok(Vault.Make(32, false).All(char.IsLetterOrDigit) && Vault.Make(32, false).Length == 32, "no symbols when not wanted");
+        var each = string.Concat(Enumerable.Range(0, 2000).Select(i => Vault.Make(32, true))).GroupBy(c => c).Select(g => g.Count()).ToList();
+        Ok(each.Count == 70 && each.Min() > 700 && each.Max() < 1130, "all characters are about equally likely");
     }
 
     static void TapTests()

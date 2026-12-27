@@ -26,7 +26,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("GhostKey")]
 [assembly: AssemblyProduct("GhostKey")]
 [assembly: AssemblyDescription("Offline password manager")]
-[assembly: AssemblyVersion("2026.12.27.3")]
+[assembly: AssemblyVersion("2026.12.27.4")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 
 public class Settings
@@ -36,14 +36,22 @@ public class Settings
     public int LockMinutes { get; set; }
     public bool Dark { get; set; }
     public bool Professional { get; set; } // the look; false is Fantasy
-    public Settings() { Key = new Hotkey { Vk = 0xA2, Scan = 0x1D, Presses = 2 }; LockMinutes = 15; }
+    public int Fill { get; set; }             // what a click types: 0 the password, 1 the username, Tab and the password, 2 the same and Enter
+    public int MakeLength { get; set; }
+    public bool MakeSymbols { get; set; }
+    public string BackupFolder { get; set; }  // null: off
+    public Settings() { Key = new Hotkey { Vk = 0xA2, Scan = 0x1D, Presses = 2 }; LockMinutes = 15; MakeLength = 20; MakeSymbols = true; }
 
     public static Settings Load(string path)
     {
         foreach (var p in new[] { path, path + ".bak" }) try
         {
             var s = new JavaScriptSerializer().Deserialize<Settings>(File.ReadAllText(p));
-            if (s != null && s.Key != null && s.Key.Vk > 0 && s.Key.Vk < 256 && s.Key.Presses >= 1 && s.Key.Presses <= 3 && s.LockMinutes >= 0) return s;
+            if (s != null && s.Key != null && s.Key.Vk > 0 && s.Key.Vk < 256 && s.Key.Presses >= 1 && s.Key.Presses <= 3 && s.LockMinutes >= 0)
+            {
+                if (!new[] { 12, 16, 20, 32 }.Contains(s.MakeLength)) s.MakeLength = 20;
+                return s;
+            }
         }
         catch (Exception) { } // missing or damaged settings: start from the defaults, the vault is a separate file
         return new Settings();
@@ -66,6 +74,12 @@ class App
     Entry editing;
     IntPtr target;
     string view;
+    string kind;        // of the entry being added or edited: "", "Card", "Wifi" or "Note"
+    string filter = ""; // what the list shows: "" everything, "*" favorites, "#Card" a kind, "/Work" a folder
+    string made;        // the last generated password, so a new length or symbol choice can replace it
+    string backupNote; bool backupFailed;
+    ContextMenu menu;   // the last one opened by a button
+    Task backing;       // the running backup, if any
     bool busy, loading, deleteArmed, lockPending;
     DateTime lastUse = DateTime.UtcNow;
 
@@ -94,6 +108,7 @@ class App
         ThreadPool.RegisterWaitForSingleObject(wake, (o, t) => app.Dispatcher.BeginInvoke(new Action(() => me.Open(IntPtr.Zero))), null, -1, false);
         if (!args.Contains("--hidden") || !File.Exists(VaultPath)) app.Dispatcher.BeginInvoke(new Action(() => me.Open(IntPtr.Zero)));
         app.Run();
+        if (me.backing != null) me.backing.Wait(5000); // let a running backup finish
         me.tray.Dispose();
     }
 
@@ -167,6 +182,7 @@ class App
         win.PreviewMouseMove += (s, e) => lastUse = DateTime.UtcNow;
         win.PreviewKeyDown += OnKey;
         win.IsVisibleChanged += (s, e) => Motion();
+        win.DpiChanged += (s, e) => win.Dispatcher.BeginInvoke(new Action(() => { if (set.Professional || view == null) return; art.Clear(); win.Resources["Wood"] = Art("wood"); Paint(); })); // moved to a sharper or coarser screen
         win.Closing += (s, e) => { e.Cancel = true; Hide(); }; // Alt+F4 hides; Exit is in the tray menu
         // A half-typed entry or setting stays up while the user looks something up in another window.
         win.Deactivated += (s, e) =>
@@ -182,12 +198,13 @@ class App
         Click("AddBtn", () => Edit(null)); Click("EmptyAdd", () => Edit(null)); Click("SettingsBtn", () => Show("Settings"));
         Click("SetupBtn", Setup); Click("UnlockBtn", Unlock); Click("SaveBtn", SaveEntry); Click("DelBtn", DeleteEntry);
         Click("Eye", () => Reveal(Box("EPwShown").Visibility != Visibility.Visible));
+        Click("MakeBtn", Generate); Click("ShowBtn", PickFilter); Click("FolderPick", PickFolder); Click("BackupBtn", PickBackup);
         Click("MasterBtn", () => Show("Setup"));
         Click("FolderBtn", () => Process.Start("explorer.exe", "/select,\"" + VaultPath + "\""));
         Click("KeyBtn", CaptureKey);
 
         foreach (var n in new[] { "Sky", "Bar", "Foot" }) if (win.FindName(n) != null) Get<Border>(n).MouseLeftButtonDown += (s, e) => { if (e.ButtonState == MouseButtonState.Pressed) win.DragMove(); };
-        foreach (var n in new[] { "SetupErr", "UnlockErr", "EditErr", "KeyNote" }) Text(n).SizeChanged += (s, e) => Fit(); // a message that wraps makes room for itself
+        foreach (var n in new[] { "SetupErr", "UnlockErr", "EditErr", "KeyNote", "BackupNote" }) Text(n).SizeChanged += (s, e) => Fit(); // a message that wraps makes room for itself
         Pass("NewPw").PasswordChanged += (s, e) => Meter();
         var search = Box("Search");
         search.TextChanged += (s, e) => { Text("SearchHint").Visibility = search.Text == "" ? Visibility.Visible : Visibility.Collapsed; Fill(); };
@@ -196,17 +213,18 @@ class App
         list.AddHandler(ButtonBase.ClickEvent, new RoutedEventHandler((s, e) => Edit((Entry)((FrameworkElement)e.OriginalSource).DataContext)));
         Entry pressed = null;
         list.PreviewMouseLeftButtonDown += (s, e) => pressed = Under(e);
-        list.MouseLeftButtonUp += (s, e) => { var x = Under(e); if (x != null && x == pressed) TypeOut(x.Password); pressed = null; };
+        list.MouseLeftButtonUp += (s, e) => { var x = Under(e); if (x != null && x == pressed) Use(x); pressed = null; };
         list.GotKeyboardFocus += (s, e) => { var row = e.NewFocus as ListBoxItem; if (row != null) row.IsSelected = true; }; // so Enter and the menu key work on a row reached with Tab
         list.PreviewMouseRightButtonDown += (s, e) => list.SelectedItem = Under(e);
-        list.ContextMenuOpening += (s, e) => { if (list.SelectedItem == null) e.Handled = true; };
-        Get<MenuItem>("MPass").Click += (s, e) => TypeOut(((Entry)list.SelectedItem).Password);
-        Get<MenuItem>("MUser").Click += (s, e) => TypeOut(((Entry)list.SelectedItem).User);
-        Get<MenuItem>("MEdit").Click += (s, e) => Edit((Entry)list.SelectedItem);
+        list.ContextMenuOpening += (s, e) => { if (list.SelectedItem == null) e.Handled = true; else RowMenu(list.ContextMenu, (Entry)list.SelectedItem); };
 
         foreach (RadioButton r in Get<StackPanel>("Presses").Children) { var b = r; b.Checked += (s, e) => { if (loading) return; set.Key = With(set.Key, int.Parse((string)b.Tag)); keys.Key = set.Key; SaveSettings(); KeyChanged(); }; }
         foreach (RadioButton r in Get<StackPanel>("LockAfter").Children) { var b = r; b.Checked += (s, e) => { if (loading) return; set.LockMinutes = int.Parse((string)b.Tag); SaveSettings(); }; }
         foreach (RadioButton r in Get<StackPanel>("Look").Children) { var b = r; b.Checked += (s, e) => { if (!loading) win.Dispatcher.BeginInvoke(new Action(() => ChangeLook((string)b.Tag == "Professional"))); }; } // later: the click is still inside the controls being replaced
+        foreach (RadioButton r in Get<StackPanel>("Fill").Children) { var b = r; b.Checked += (s, e) => { if (loading) return; set.Fill = int.Parse((string)b.Tag); SaveSettings(); }; }
+        foreach (RadioButton r in Get<StackPanel>("Kinds").Children) { var b = r; b.Checked += (s, e) => { if (!loading) SetKind((string)b.Tag); }; }
+        foreach (RadioButton r in Get<StackPanel>("Lengths").Children) { var b = r; b.Checked += (s, e) => { if (loading) return; set.MakeLength = int.Parse((string)b.Tag); SaveSettings(); Regenerate(); }; }
+        var symbols = Get<CheckBox>("Symbols"); symbols.Click += (s, e) => { set.MakeSymbols = symbols.IsChecked == true; SaveSettings(); Regenerate(); };
         var dark = Get<CheckBox>("Dark"); dark.Click += (s, e) => { set.Dark = dark.IsChecked == true; Theme(); SaveSettings(); };
         var start = Get<CheckBox>("Startup");
         start.Click += (s, e) =>
@@ -233,6 +251,7 @@ class App
         {
             if (vault == null) Recover();
             target = Win.IsTarget(front) ? front : IntPtr.Zero;
+            filter = ""; // every opening starts with everything, so nothing seems to be missing
             Show(vault != null ? "List" : File.Exists(VaultPath) ? "Unlock" : "Setup");
             Win.Place(hwnd, front == IntPtr.Zero ? Win.GetForegroundWindow() : front);
             Rise();
@@ -248,6 +267,8 @@ class App
     void Hide()
     {
         keys.Capture(null);
+        if (menu != null) menu.IsOpen = false; // menus are windows of their own and would stay
+        if (Get<ListBox>("List").ContextMenu != null) Get<ListBox>("List").ContextMenu.IsOpen = false;
         win.Hide();
         ClearFields(); // no secrets left sitting in hidden text boxes
     }
@@ -273,9 +294,11 @@ class App
 
     void ClearFields()
     {
-        foreach (var n in new[] { "Pw", "CurrentPw", "NewPw", "NewPw2", "EPw" }) Pass(n).Clear();
-        foreach (var n in new[] { "EPwShown", "ETitle", "EUser", "Search" }) Box(n).Clear();
-        editing = null;
+        foreach (var n in new[] { "Pw", "CurrentPw", "NewPw", "NewPw2", "EPw", "ECode" }) Pass(n).Clear();
+        foreach (var n in new[] { "EPwShown", "ECodeShown", "ETitle", "EUser", "EExpiry", "ENote", "EFolder", "Search" }) Box(n).Clear();
+        // Undo must not bring back the last entry. Later, because WPF refuses this while it is still handling a key press.
+        win.Dispatcher.BeginInvoke(new Action(() => { foreach (var n in new[] { "EPwShown", "ECodeShown", "ETitle", "EUser", "EExpiry", "ENote", "EFolder" }) { Box(n).IsUndoEnabled = false; Box(n).IsUndoEnabled = true; } }), DispatcherPriority.Input);
+        editing = null; made = null;
     }
 
     void Show(string v)
@@ -289,7 +312,7 @@ class App
         Get<Button>("BackBtn").Visibility = sub ? Visibility.Visible : Visibility.Collapsed;
         ((UIElement)win.FindName("Logo")).Visibility = sub ? Visibility.Collapsed : Visibility.Visible;
         Get<Border>("Bar").Visibility = v == "List" ? Visibility.Collapsed : Visibility.Visible; // the list starts with the search line
-        Text("Head").Text = v == "Settings" ? "Settings" : v == "Edit" ? "Add password" : v == "Setup" && open ? "Master login" : "GhostKey";
+        Text("Head").Text = v == "Settings" ? "Settings" : v == "Setup" && open ? "Master login" : "GhostKey";
 
         if (!set.Professional)
         {
@@ -348,12 +371,13 @@ class App
         lastUse = DateTime.UtcNow;
         bool ctrl = Keyboard.Modifiers == ModifierKeys.Control;
         if (e.Key == Key.Escape) { if (vault != null && view != "List") Back(); else Hide(); e.Handled = true; }
+        else if (e.Key == Key.Enter && Keyboard.FocusedElement == Box("ENote") && !ctrl) { } // a new line in the note; Ctrl+Enter saves
         else if (e.Key == Key.Enter && !(Keyboard.FocusedElement is Button))
         {
             if (view == "Setup") Setup();
             else if (view == "Unlock") Unlock();
             else if (view == "Edit") SaveEntry();
-            else if (view == "List" && Get<ListBox>("List").SelectedItem != null) TypeOut(((Entry)Get<ListBox>("List").SelectedItem).Password);
+            else if (view == "List" && Get<ListBox>("List").SelectedItem != null) Use((Entry)Get<ListBox>("List").SelectedItem);
             else return;
             e.Handled = true;
         }
@@ -405,6 +429,8 @@ class App
         vault = v; set.User = user; SaveSettings();
         Show("List");
         if (!backupToo) tray.ShowBalloonTip(5000, "GhostKey", "Master login changed, but vault.ghost.bak still opens with the old one until you next save an entry.", System.Windows.Forms.ToolTipIcon.Warning);
+        else if (set.BackupFolder != null) tray.ShowBalloonTip(5000, "GhostKey", "Master login changed. Backups from earlier days still open with the old one.", System.Windows.Forms.ToolTipIcon.Info);
+        Backup();
         Settle();
     }
 
@@ -428,6 +454,7 @@ class App
         vault = v;
         if (set.User != user) { set.User = user; SaveSettings(); }
         Show("List");
+        Backup(); // catches up if the folder was missing last time
         Settle();
     }
 
@@ -455,18 +482,22 @@ class App
         if (vault == null) return;
         string q = Box("Search").Text.Trim();
         Func<string, bool> has = t => (t ?? "").IndexOf(q, StringComparison.CurrentCultureIgnoreCase) >= 0;
-        var items = vault.Entries.Where(e => has(e.Title) || has(e.User)).OrderBy(e => e.Title, StringComparer.CurrentCultureIgnoreCase).ToList();
+        if (filter.StartsWith("/") && !Folders().Contains(filter.Substring(1))) filter = ""; // its last entry moved out
+        var items = vault.Entries.Where(Shown).Where(e => has(e.Title) || has(e.User) || has(e.Folder) || has(e.Note)).OrderByDescending(e => e.Favorite).ThenBy(e => e.Title, StringComparer.CurrentCultureIgnoreCase).ToList();
         var l = Get<ListBox>("List");
         l.ItemsSource = items;
         l.SelectedIndex = q != "" && items.Count > 0 ? 0 : -1;
         bool none = vault.Entries.Count == 0;
         Get<StackPanel>("Empty").Visibility = items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        Text("EmptyTitle").Text = none ? "No passwords yet" : "No match";
-        Text("EmptyText").Text = none ? "Add one, then click any password box and press" : "Nothing is saved under that name.";
+        Get<Button>("ShowBtn").Visibility = none ? Visibility.Collapsed : Visibility.Visible;
+        Text("ShowText").Text = FilterName(filter);
+        Text("EmptyTitle").Text = none ? "No passwords yet" : q == "" ? "Nothing here yet" : "No match";
+        Text("EmptyText").Text = none ? "Add one, then click any " + FirstBox() + " box and press" : q == "" ? "Nothing is saved under " + FilterName(filter) + "." : filter == "" ? "Nothing is saved under that name." : "Nothing under " + FilterName(filter) + " matches. Choose All to search everything.";
         Get<Button>("EmptyAdd").Visibility = Get<Viewbox>("EmptyKeys").Visibility = none ? Visibility.Visible : Visibility.Collapsed;
         if (none) Get<Viewbox>("EmptyKeys").Child = Caps(Times());
     }
 
+    string FirstBox() { return set.Fill > 0 ? "username" : "password"; } // where a click starts typing
     string Times() { return new[] { " once", " twice", " 3 times" }[set.Key.Presses - 1]; }
     string Presses() { return "press " + Win.KeyName(set.Key) + Times(); }
 
@@ -489,17 +520,92 @@ class App
         var t = Text("Status");
         t.SetResourceReference(TextBlock.ForegroundProperty, problem == null ? "Muted" : "Bad");
         bool none = vault == null || vault.Entries.Count == 0; // the empty list already explains what to do
-        t.Text = problem ?? (none ? "" : target == IntPtr.Zero ? "Click a password box, then " + Presses() : "Types into " + Win.Title(target));
+        t.Text = problem ?? (none ? "" : target == IntPtr.Zero ? "Click a " + FirstBox() + " box, then " + Presses() : "Types into " + Win.Title(target));
         var icon = Get<Image>("TargetIcon");
         icon.Source = problem == null && !none && target != IntPtr.Zero ? Win.ProgramIcon(target) : null;
         icon.Visibility = icon.Source == null ? Visibility.Collapsed : Visibility.Visible;
     }
 
-    async void TypeOut(string text)
+    // ---- folders, favorites and kinds
+
+    static readonly string[] Kinds = { "", "Card", "Wifi", "Note" }, KindNames = { "Logins", "Cards", "Wi-Fi", "Notes" };
+
+    static string KindOf(Entry e) { return Kinds.Contains(e.Kind) ? e.Kind : ""; }
+    List<string> Folders() { return vault.Entries.Select(e => e.Folder).Where(f => !string.IsNullOrEmpty(f)).Distinct().OrderBy(f => f, StringComparer.CurrentCultureIgnoreCase).ToList(); }
+    bool Shown(Entry e) { return filter == "" || (filter == "*" ? e.Favorite : filter[0] == '#' ? KindOf(e) == filter.Substring(1) : e.Folder == filter.Substring(1)); }
+    static string FilterName(string f) { return f == "" ? "All" : f == "*" ? "Favorites" : f[0] == '#' ? KindNames[Array.IndexOf(Kinds, f.Substring(1))] : f.Substring(1); }
+
+    void Item(ItemsControl menu, string text, Action a)
+    {
+        var i = new MenuItem { Header = text };
+        i.Click += (s, e) => { if (vault == null) return; lastUse = DateTime.UtcNow; a(); }; // it may have locked while the menu was open
+        menu.Items.Add(i);
+    }
+    static void Line(ItemsControl menu) { menu.Items.Add(new Separator()); }
+
+    /// An empty menu that opens under a button. It is not part of the window, so it gets the look's styles handed to it.
+    ContextMenu Under(string button) { return menu = new ContextMenu { Resources = win.Resources, PlacementTarget = Get<Button>(button), Placement = PlacementMode.Bottom }; }
+
+    void PickFilter() { var m = Under("ShowBtn"); FilterMenu(m); m.IsOpen = true; }
+    void FilterMenu(ItemsControl m)
+    {
+        Action<string> add = f => Item(m, FilterName(f), () => { filter = f; Fill(); FocusFirst(); });
+        add(""); add("*");
+        foreach (var k in Kinds.Where(k => vault.Entries.Any(e => KindOf(e) == k))) add("#" + k);
+        if (Folders().Count > 0) Line(m);
+        foreach (var f in Folders()) add("/" + f);
+    }
+
+    void PickFolder()
+    {
+        var m = Under("FolderPick");
+        foreach (var f in Folders()) { var name = f; Item(m, name, () => Box("EFolder").Text = name); }
+        if (m.Items.Count == 0) m.Items.Add(new MenuItem { Header = "Type a name to make the first folder", IsEnabled = false });
+        m.IsOpen = true;
+    }
+
+    void RowMenu(ItemsControl m, Entry e)
+    {
+        m.Items.Clear();
+        string k = KindOf(e);
+        Action<string, string> type = (label, text) => { if (!string.IsNullOrEmpty(text)) Item(m, label, () => TypeOut(false, text)); };
+        if (k == "Card") { type("Type card number", e.Digits); type("Type name on card", e.User); type("Type expiry", e.Expiry); type("Type security code", e.Code); }
+        else if (k != "Note") type("Type password", e.Password);
+        if (k == "")
+        {
+            type("Type username", e.User);
+            if (!string.IsNullOrEmpty(e.User)) { Item(m, "Type full login", () => TypeOut(false, e.User, e.Password)); Item(m, "Type full login, then Enter", () => TypeOut(true, e.User, e.Password)); }
+        }
+        if (m.Items.Count > 0) Line(m);
+        Item(m, k == "Note" ? "Open" : "Edit", () => Edit(e));
+        Item(m, e.Favorite ? "Remove from favorites" : "Add to favorites", () => Favor(e));
+    }
+
+    void Favor(Entry e)
+    {
+        var c = e.Copy(); c.Favorite = !e.Favorite;
+        try { vault.Save(vault.Entries.Select(x => x == e ? c : x).ToList()); }
+        catch (Exception x) { Status("Not saved. " + Explain(x)); return; }
+        Fill();
+        Get<ListBox>("List").SelectedItem = c;
+        Backup();
+    }
+
+    /// A click or Enter on a row.
+    void Use(Entry e)
+    {
+        string k = KindOf(e);
+        if (k == "Note") Edit(e);
+        else if (k == "Card") TypeOut(false, e.Digits);
+        else if (k == "" && set.Fill > 0) { if (string.IsNullOrEmpty(e.User)) TypeOut(set.Fill == 2, e.Password); else TypeOut(set.Fill == 2, e.User, e.Password); }
+        else TypeOut(false, e.Password);
+    }
+
+    async void TypeOut(bool enter, params string[] fields)
     {
         if (busy) return;
-        if (string.IsNullOrEmpty(text)) { Status("Nothing is saved there for this entry."); return; }
-        if (!Win.IsTarget(target)) { Status("Click the password box first, then " + Presses() + "."); return; }
+        if (fields.Any(string.IsNullOrEmpty)) { Status("Nothing is saved there for this entry."); return; }
+        if (!Win.IsTarget(target)) { Status("Click the " + (fields.Length > 1 ? "username" : "password") + " box first, then " + Presses() + "."); return; }
         if (Win.RunsAboveUs(target)) { Status("That window runs as administrator, so Windows blocks typing into it. Exit GhostKey from the tray, then run it as administrator."); return; }
         IntPtr to = target;
         busy = true;
@@ -508,7 +614,7 @@ class App
         {
             Win.Activate(to);
             Hide();
-            problem = await Task.Run(() => Win.Type(to, text));
+            problem = await Task.Run(() => Win.Type(to, fields, enter));
         }
         finally { busy = false; lastUse = DateTime.UtcNow; }
         if (problem != null) tray.ShowBalloonTip(5000, "GhostKey", problem, System.Windows.Forms.ToolTipIcon.Warning);
@@ -521,33 +627,79 @@ class App
     {
         Show("Edit");
         editing = e;
-        Text("Head").Text = e == null ? "Add password" : "Edit password";
+        // A new entry starts in the folder or kind the list was showing.
+        if (e == null) e = new Entry { Kind = filter.StartsWith("#") ? filter.Substring(1) : "", Folder = filter.StartsWith("/") ? filter.Substring(1) : "", Favorite = filter == "*" };
         Text("EditErr").Text = "";
-        Box("ETitle").Text = e == null ? "" : e.Title;
-        Box("EUser").Text = e == null ? "" : e.User;
-        Reveal(false); // before loading: hiding copies the shown box over the password
-        Pass("EPw").Password = e == null ? "" : e.Password;
+        Box("ETitle").Text = e.Title ?? ""; Box("EUser").Text = e.User ?? ""; Box("EExpiry").Text = e.Expiry ?? ""; Box("ENote").Text = e.Note ?? ""; Box("EFolder").Text = e.Folder ?? "";
+        Get<CheckBox>("EFav").IsChecked = e.Favorite;
+        Reveal(false); // before loading: hiding copies the shown boxes over the hidden ones
+        Pass("EPw").Password = e.Password ?? ""; Pass("ECode").Password = e.Code ?? "";
+        loading = true;
+        foreach (RadioButton r in Get<StackPanel>("Kinds").Children) r.IsChecked = (string)r.Tag == KindOf(e);
+        foreach (RadioButton r in Get<StackPanel>("Lengths").Children) r.IsChecked = (string)r.Tag == set.MakeLength.ToString();
+        Get<CheckBox>("Symbols").IsChecked = set.MakeSymbols;
+        loading = false;
+        Get<Border>("KindRow").Visibility = editing == null ? Visibility.Visible : Visibility.Collapsed;
+        SetKind(KindOf(e));
         deleteArmed = false;
         Get<Button>("DelBtn").Content = "Delete";
-        Get<Button>("DelBtn").Visibility = e == null ? Visibility.Collapsed : Visibility.Visible;
+        Get<Button>("DelBtn").Visibility = editing == null ? Visibility.Collapsed : Visibility.Visible;
+        Fit();
     }
+
+    /// Shows the boxes this kind of entry has, and names them.
+    void SetKind(string k)
+    {
+        kind = k;
+        int i = Array.IndexOf(Kinds, k);
+        Text("Head").Text = (editing == null ? "Add " : "Edit ") + new[] { "login", "card", "Wi-Fi", "note" }[i];
+        Action<string, bool> show = (n, on) => ((UIElement)win.FindName(n)).Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+        show("UserRow", k == "" || k == "Card"); show("SecretRow", k != "Note"); show("MakeRow", k == "" || k == "Wifi"); show("CardRow", k == "Card"); show("NoteRow", k == "Note");
+        Action<string, Control, string> name = (label, box, t) => { Text(label).Text = t; System.Windows.Automation.AutomationProperties.SetName(box, t); };
+        name("CTitle", Box("ETitle"), new[] { "Site or app", "Label", "Network name", "Title" }[i]);
+        name("CUser", Box("EUser"), k == "Card" ? "Name on card" : "Username or email");
+        name("CPw", Pass("EPw"), k == "Card" ? "Card number" : "Password");
+        System.Windows.Automation.AutomationProperties.SetName(Box("EPwShown"), Text("CPw").Text + ", shown");
+        Reveal(Box("EPwShown").Visibility == Visibility.Visible); // names the eye button for this kind
+        Text("EditErr").Text = "";
+        Fit();
+    }
+
+    void Generate()
+    {
+        Reveal(true);
+        Box("EPwShown").Text = made = Vault.Make(set.MakeLength, set.MakeSymbols);
+    }
+
+    /// Only replaces a password that was generated and not touched since.
+    void Regenerate() { if (made != null && Secret("EPw") == made) Generate(); }
+
+    string Secret(string n) { return Box(n + "Shown").Visibility == Visibility.Visible ? Box(n + "Shown").Text : Pass(n).Password; }
 
     void Reveal(bool on)
     {
-        var p = Pass("EPw"); var t = Box("EPwShown"); var eye = Get<Button>("Eye");
-        if (on) t.Text = p.Password;
-        else if (t.Visibility == Visibility.Visible) { p.Password = t.Text; t.Clear(); }
-        t.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
-        p.Visibility = on ? Visibility.Collapsed : Visibility.Visible;
-        string label = on ? "Hide password" : "Show password";
+        foreach (var n in new[] { "EPw", "ECode" })
+        {
+            var p = Pass(n); var t = Box(n + "Shown"); bool was = t.Visibility == Visibility.Visible;
+            if (on && !was) t.Text = p.Password;
+            else if (!on && was) { p.Password = t.Text; t.Clear(); }
+            t.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+            p.Visibility = on ? Visibility.Collapsed : Visibility.Visible;
+        }
+        var eye = Get<Button>("Eye");
+        string label = (on ? "Hide " : "Show ") + (kind == "Card" ? "number and code" : "password");
         eye.Content = on ? "\uED1A" : "\uE7B3"; eye.ToolTip = label;
         System.Windows.Automation.AutomationProperties.SetName(eye, label);
     }
 
     void SaveEntry()
     {
-        var e = new Entry { Title = Box("ETitle").Text.Trim(), User = Box("EUser").Text.Trim(), Password = Box("EPwShown").Visibility == Visibility.Visible ? Box("EPwShown").Text : Pass("EPw").Password };
-        if (e.Title == "" || e.Password == "") { Text("EditErr").Text = e.Title == "" ? "Give it a name." : "Enter the password."; return; }
+        var e = new Entry { Title = Box("ETitle").Text.Trim(), Kind = kind, Folder = Box("EFolder").Text.Trim(), Favorite = Get<CheckBox>("EFav").IsChecked == true };
+        if (kind == "Note") e.Note = Box("ENote").Text; else e.Password = Secret("EPw");
+        if (kind == "" || kind == "Card") e.User = Box("EUser").Text.Trim();
+        if (kind == "Card") { e.Password = e.Password.Trim(); e.Expiry = Box("EExpiry").Text.Trim(); e.Code = Secret("ECode").Trim(); }
+        if (e.Title == "" || string.IsNullOrEmpty(e.Password + e.Note)) { Text("EditErr").Text = e.Title == "" ? "Give it a name." : kind == "Note" ? "Write the note." : kind == "Card" ? "Enter the card number." : "Enter the password."; return; }
+        e.Folder = vault.Entries.Where(x => x != editing).Select(x => x.Folder).FirstOrDefault(f => e.Folder.Equals(f, StringComparison.CurrentCultureIgnoreCase)) ?? e.Folder; // "work" goes into "Work"
         Store(vault.Entries.Where(x => x != editing).Concat(new[] { e }).ToList());
     }
 
@@ -562,6 +714,75 @@ class App
         try { vault.Save(list); }
         catch (Exception x) { Text("EditErr").Text = "Not saved. " + Explain(x); return; }
         Show("List");
+        Backup();
+    }
+
+    // ---- backups
+
+    /// Copies the encrypted vault to the backup folder, away from the window's thread because that folder may be slow or offline.
+    void Backup()
+    {
+        string folder = set.BackupFolder;
+        if (folder == null) return;
+        byte[] f;
+        try { f = File.ReadAllBytes(VaultPath); } // here, not later: reading it during a save would make the save fail
+        catch (Exception x) { BackedUp(folder, x.Message); return; }
+        backing = (backing ?? Task.FromResult(0)).ContinueWith(t =>
+        {
+            string problem = null;
+            try { Vault.Backup(f, folder, DateTime.Now, 10); } catch (Exception x) { problem = x is DirectoryNotFoundException ? "The folder isn't there." : x.Message; }
+            win.Dispatcher.BeginInvoke(new Action(() => BackedUp(folder, problem)));
+        });
+    }
+
+    void BackedUp(string folder, string problem)
+    {
+        if (folder != set.BackupFolder) return; // changed meanwhile
+        backupNote = problem == null ? "Backed up. One copy a day, the last 10 are kept." : "Not backed up. " + problem;
+        if (problem != null && !backupFailed) tray.ShowBalloonTip(5000, "GhostKey", "Your vault is saved, but the backup didn't work. " + problem, System.Windows.Forms.ToolTipIcon.Warning);
+        backupFailed = problem != null;
+        if (view == "Settings") BackupRow();
+    }
+
+    void BackupRow()
+    {
+        string folder = set.BackupFolder;
+        string name = folder == null ? "Choose a folder" : Path.GetFileName(folder.TrimEnd('\\'));
+        Get<Button>("BackupBtn").Content = new TextBlock { Text = name == "" ? folder : name, TextTrimming = TextTrimming.CharacterEllipsis };
+        Get<Button>("BackupBtn").ToolTip = folder;
+        System.Windows.Automation.AutomationProperties.SetName(Get<Button>("BackupBtn"), folder == null ? "Backups: choose a folder" : "Backups: " + folder);
+        var n = Text("BackupNote");
+        n.SetResourceReference(TextBlock.ForegroundProperty, folder != null && backupFailed ? "Bad" : "Muted");
+        n.Text = folder == null ? "Keeps encrypted copies in another folder, such as one in your cloud drive." : backupNote ?? "One copy a day, the last 10 are kept.";
+    }
+
+    void PickBackup()
+    {
+        if (set.BackupFolder == null) { ChooseBackup(); return; }
+        var m = Under("BackupBtn"); BackupMenu(m); m.IsOpen = true;
+    }
+    void BackupMenu(ItemsControl m)
+    {
+        Item(m, "Open the folder", () => { if (Directory.Exists(set.BackupFolder)) Process.Start("explorer.exe", "\"" + set.BackupFolder + "\""); else BackedUp(set.BackupFolder, "The folder isn't there."); });
+        Item(m, "Choose another folder", ChooseBackup);
+        Line(m);
+        Item(m, "Turn off", () => SetBackup(null));
+    }
+
+    class Owner : System.Windows.Forms.IWin32Window { public IntPtr Handle { get; set; } }
+
+    void ChooseBackup()
+    {
+        using (var d = new System.Windows.Forms.FolderBrowserDialog { Description = "Where should GhostKey keep encrypted copies of your vault?", SelectedPath = set.BackupFolder ?? "" })
+            if (d.ShowDialog(new Owner { Handle = hwnd }) == System.Windows.Forms.DialogResult.OK) SetBackup(d.SelectedPath);
+    }
+
+    void SetBackup(string folder)
+    {
+        set.BackupFolder = folder; backupNote = null; backupFailed = false;
+        SaveSettings();
+        if (view == "Settings") BackupRow();
+        Backup();
     }
 
     // ---- settings
@@ -574,7 +795,9 @@ class App
         foreach (RadioButton r in Get<StackPanel>("Presses").Children) r.IsChecked = (string)r.Tag == set.Key.Presses.ToString();
         foreach (RadioButton r in Get<StackPanel>("LockAfter").Children) r.IsChecked = (string)r.Tag == set.LockMinutes.ToString();
         foreach (RadioButton r in Get<StackPanel>("Look").Children) r.IsChecked = (string)r.Tag == (set.Professional ? "Professional" : "Fantasy");
+        foreach (RadioButton r in Get<StackPanel>("Fill").Children) r.IsChecked = (string)r.Tag == set.Fill.ToString();
         Get<CheckBox>("Dark").IsChecked = set.Dark;
+        BackupRow();
         using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) Get<CheckBox>("Startup").IsChecked = k != null && RunCommand.Equals(k.GetValue("GhostKey") as string, StringComparison.OrdinalIgnoreCase);
         var v = Assembly.GetExecutingAssembly().GetName().Version;
         Text("About").Text = string.Format("GhostKey {0}.{1}.{2}.{3:00}  ·  Created by Wahaj x Sameer", v.Major, v.Minor, v.Build, v.Revision);
@@ -652,18 +875,37 @@ class App
     ImageSource Art(string name)
     {
         name = (set.Dark ? "night-" : "dawn-") + name + ".png";
-        ImageSource known; if (art.TryGetValue(name, out known)) return known;
+        int width = (int)Math.Min(920, Math.Ceiling(460 * VisualTreeHelper.GetDpi(win).DpiScaleX)); // no larger than this screen shows it: the pictures are most of the app's memory
+        ImageSource known; if (art.TryGetValue(name + width, out known)) return known;
         using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream(name))
         {
             if (s == null) return null;
-            var i = new BitmapImage(); i.BeginInit(); i.CacheOption = BitmapCacheOption.OnLoad; i.StreamSource = s; i.EndInit(); i.Freeze();
-            return art[name] = i;
+            var i = new BitmapImage(); i.BeginInit(); i.CacheOption = BitmapCacheOption.OnLoad; i.DecodePixelWidth = width; i.StreamSource = s; i.EndInit(); i.Freeze();
+            return art[name + width] = Trim(i);
         }
+    }
+
+    /// Keeps only the painted part of a mostly empty layer, drawn where it was, so the layers need a fraction of the memory.
+    static ImageSource Trim(BitmapSource b)
+    {
+        int w = b.PixelWidth, h = b.PixelHeight, l = w, t = h, r = -1, d = -1;
+        var c = new FormatConvertedBitmap(b, PixelFormats.Pbgra32, null, 0);
+        var px = new int[w * h]; c.CopyPixels(px, w * 4, 0);
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) if (px[y * w + x] != 0) { if (x < l) l = x; if (x > r) r = x; if (y < t) t = y; d = y; }
+        if (r < 0) return b;
+        int cw = r - l + 1, ch = d - t + 1;
+        var part = new int[cw * ch]; for (int y = 0; y < ch; y++) Array.Copy(px, (y + t) * w + l, part, y * cw, cw);
+        var g = new DrawingGroup();
+        g.Children.Add(new GeometryDrawing(Brushes.Transparent, null, new RectangleGeometry(new Rect(0, 0, w, h)))); // the full size, so nothing moves
+        g.Children.Add(new ImageDrawing(BitmapSource.Create(cw, ch, 96, 96, PixelFormats.Pbgra32, null, part, cw * 4), new Rect(l, t, cw, ch)));
+        var i = new DrawingImage(g); i.Freeze();
+        return i;
     }
 
     void Paint()
     {
         string scene = view == "Unlock" ? "gate" : view == "List" || view == "Setup" && vault == null ? "valley" : "ridge"; // larger when there is little else on the screen
+        foreach (var k in art.Keys.Where(k => !k.Contains("-" + scene) && !k.Contains("-wood")).ToList()) art.Remove(k); // reading one again takes a few hundredths of a second
         Get<Image>("Scene").Source = Art(scene);
         foreach (var p in new[] { "Stars1=stars1", "Stars2=stars2", "Mist1=mist", "Mist2=mist", "LampGlow=glow", "Body=body", "Blink=blink", "LampKey=key" })
         { var kv = p.Split('='); Get<Image>(kv[0]).Source = Art(scene + "-" + kv[1]); }

@@ -65,6 +65,15 @@ static class Shots
         using (var f = File.Create(Path.Combine(dir, theme + "-" + name + ".png"))) p.Save(f);
     }
 
+    /// Draws a menu without opening it, since an open one would appear on the real screen.
+    static void Menu(string name, Action<ContextMenu> fill)
+    {
+        var m = new ContextMenu { Resources = win.Resources, FontFamily = win.FontFamily, FontSize = win.FontSize }; fill(m);
+        m.Measure(new Size(600, 900)); m.Arrange(new Rect(m.DesiredSize)); m.UpdateLayout();
+        var b = new RenderTargetBitmap((int)Math.Ceiling(m.ActualWidth * 2), (int)Math.Ceiling(m.ActualHeight * 2), 192, 192, PixelFormats.Pbgra32); b.Render(m);
+        var p = new PngBitmapEncoder(); p.Frames.Add(BitmapFrame.Create(b)); using (var f = File.Create(Path.Combine(dir, theme + "-" + name + ".png"))) p.Save(f);
+    }
+
     static ListBoxItem Row(int i) { return (ListBoxItem)El<ListBox>("List").ItemContainerGenerator.ContainerFromIndex(i); }
 
     static double Lum(string key)
@@ -117,10 +126,10 @@ static class Shots
     [STAThread]
     static void Main(string[] args)
     {
-        bool film = args.Length > 1;
+        string only = args.Length > 1 ? args[1] : ""; bool film = only == "film"; // also "fantasy" or "professional", so the looks can be checked side by side
         dir = args.Length > 0 ? args[0] : Path.Combine(Path.GetTempPath(), "ghostkey-shots");
         Directory.CreateDirectory(dir);
-        string vaultFile = Path.Combine(dir, "sample.ghost"); File.Delete(vaultFile); File.Delete(vaultFile + ".bak");
+        string vaultFile = Path.Combine(dir, "sample" + only + ".ghost"); File.Delete(vaultFile); File.Delete(vaultFile + ".bak");
 
         Check(App.Strength("short1!") == 0 && App.Strength("aaaaaaaaaaaaaaaa") == 1 && App.Strength("1234567890") == 1, "weak passwords");
         Check(App.Strength("Tr4il-Mo0n&Copper!Lid") == 4 && App.Strength("مرحبا بالعالم") > 0, "strong and non-Latin passwords");
@@ -132,19 +141,20 @@ static class Shots
         var vault = Vault.Create(vaultFile, "sample", "sample-password");
         var many = Enumerable.Range(1, 200).Select(i => new Entry { Title = "Server " + i.ToString("000"), User = "admin" + i, Password = "x" }).ToList();
         var some = new List<Entry> {
-            new Entry { Title = "Adobe", User = "studio@example.com", Password = "x" }, new Entry { Title = "Bank portal", User = "4417 2280", Password = "x" },
+            new Entry { Title = "Adobe", User = "studio@example.com", Password = "x", Folder = "Work" }, new Entry { Title = "Bank portal", User = "4417 2280", Password = "x" },
             new Entry { Title = "Company VPN for the regional office and all branch locations", User = "a.very.long.user.name.that.keeps.going@subdomain.example.com", Password = "x" },
-            new Entry { Title = "GitHub", User = "sample-dev", Password = "x" }, new Entry { Title = "Home router", User = "", Password = "x" },
-            new Entry { Title = "Outlook", User = "sample@example.com", Password = "x" }, new Entry { Title = "البريد الإلكتروني", User = "المستخدم الرئيسي", Password = "x" } };
+            new Entry { Title = "GitHub", User = "sample-dev", Password = "x", Favorite = true, Folder = "Work" }, new Entry { Title = "Home router", User = "", Password = "x" },
+            new Entry { Title = "Everyday Visa", Kind = "Card", User = "Sample Person", Password = "4111 1111 1111 1111", Expiry = "08/29", Code = "123", Folder = "Home" },
+            new Entry { Title = "Office", Kind = "Wifi", Password = "x", Folder = "Work" }, new Entry { Title = "Door codes", Kind = "Note", Note = "Front gate 0000\r\nParking level 2, bay 14\r\n\r\nAsk reception for the spare fob.", Folder = "Home" }, new Entry { Title = "البريد الإلكتروني", User = "المستخدم الرئيسي", Password = "x" } };
 
-        foreach (var pro in film ? new[] { false } : new[] { false, true }) foreach (var dark in film ? new[] { true } : new[] { false, true })
+        foreach (var pro in film || only == "fantasy" ? new[] { false } : only == "professional" ? new[] { true } : new[] { false, true }) foreach (var dark in film ? new[] { true } : new[] { false, true })
         {
             theme = (pro ? "professional-" : "fantasy-") + (dark ? "dark" : "light");
             app = (App)FormatterServices.GetUninitializedObject(typeof(App)); // skips the constructor: no hook, no tray icon
             win = new Window();
             var set = new Settings { Professional = pro, Dark = dark, User = "sample" };
             Put("win", win); Put("set", set); Put("art", new Dictionary<string, ImageSource>()); Put("tray", new System.Windows.Forms.NotifyIcon());
-            Put("keys", FormatterServices.GetUninitializedObject(typeof(KeyWatcher)));
+            Put("filter", ""); Put("keys", FormatterServices.GetUninitializedObject(typeof(KeyWatcher)));
             Do("Dress");
             foreach (var t in new[] { "Ink", "Muted", "Bad" }) { Contrast(t, "Page", 4.5); Contrast(t, "Panel", 4.5); }
             if (!pro) { Contrast("Ink", "Lamp", 4.5); Contrast("Ink", "Well", 4.5); Contrast("Muted", "Well", 4.5); }
@@ -154,7 +164,7 @@ static class Shots
             Do("Show", "Setup"); El<PasswordBox>("NewPw").Password = "Copper-lid-1984"; Flag(El<UIElement>("NewPw"), "IsKeyboardFocused", true); Shot("setup");
             Flag(El<UIElement>("NewPw"), "IsKeyboardFocused", false);
             El<PasswordBox>("NewPw").Password = "abc123"; El<TextBlock>("SetupErr").Text = "Windows won't let GhostKey write to its folder. Move GhostKey to a folder you own, such as Documents."; Shot("setup-error");
-            Do("Show", "Unlock"); Shot("unlock");
+            var draw = System.Diagnostics.Stopwatch.StartNew(); Do("Show", "Unlock"); Do("Show", "Settings"); Do("Show", "Unlock"); if (!pro) Console.WriteLine(theme + " scene change " + draw.ElapsedMilliseconds / 3 + " ms"); Shot("unlock");
             El<TextBlock>("UnlockErr").Text = "The vault file is damaged. The previous version is next to it as vault.ghost.bak."; Shot("unlock-error");
 
             Put("vault", vault);
@@ -164,14 +174,26 @@ static class Shots
             Flag(Row(3), "IsMouseOver", true); Flag(El<UIElement>("Search"), "IsKeyboardFocused", true);
             El<Image>("TargetIcon").Source = icon; El<Image>("TargetIcon").Visibility = Visibility.Visible; El<TextBlock>("Status").Text = "Types into " + string.Join(" ", Enumerable.Repeat("Sign in to your account", 1)) + " - Microsoft Edge"; Shot("list");
             Do("Status", "That window runs as administrator, so Windows blocks typing into it. Run GhostKey as administrator to use it there."); Shot("list-problem");
-            El<TextBox>("Search").Text = "zzz"; Shot("list-nomatch");
+            El<TextBox>("Search").Text = "zzz"; Shot("list-nomatch"); El<TextBox>("Search").Text = "reception"; Check(El<ListBox>("List").Items.Count == 1, "searching inside notes");
             vault.Save(many); Do("Show", "List"); Layout(); El<ListBox>("List").SelectedIndex = 120; ((ScrollViewer)((Decorator)VisualTreeHelper.GetChild(El<ListBox>("List"), 0)).Child).ScrollToVerticalOffset(117); Shot("list-200");
             int made = Enumerable.Range(0, 200).Count(i => Row(i) != null);
             Check(made < 60, "the list built " + made + " rows, so it is not virtualized");
 
             Do("Edit", some[2]); Shot("edit");
             Do("DeleteEntry"); Do("Reveal", true); El<TextBlock>("EditErr").Text = "Not saved. Windows won't let GhostKey write to its folder. Move GhostKey to a folder you own, such as Documents."; Shot("edit-error");
+            Do("Edit", new object[] { null }); El<TextBox>("ETitle").Text = "Cloud storage"; El<TextBox>("EUser").Text = "sample@example.com"; Do("Generate"); El<TextBox>("EPwShown").Text = "sq7Rk=Vt9fW2_bXe4mHz"; Shot("edit-new");
+            Do("Edit", new object[] { null }); Do("SetKind", "Card"); Shot("edit-new-card");
+            Do("Edit", some[5]); Check(El<PasswordBox>("ECode").Password == "123", "the card code did not load"); Shot("edit-card");
+            Do("Reveal", true); Check(El<TextBox>("ECodeShown").Text == "123" && El<TextBox>("EPwShown").Text.StartsWith("4111"), "showing a card"); Shot("edit-card-shown");
+            Do("Edit", some[6]); Shot("edit-wifi"); Do("Edit", some[7]); Shot("edit-note");
+            vault.Save(some); Put("filter", "/Work"); Do("Show", "List"); El<ListBox>("List").SelectedIndex = 0; Shot("list-folder"); Check(El<ListBox>("List").Items.Count == 3, "the folder shows the wrong entries");
+            foreach (var k in new[] { "*=1", "#=6", "#Card=1", "#Note=1", "=" + some.Count }) { Put("filter", k.Split('=')[0]); Do("Fill"); Check(El<ListBox>("List").Items.Count.ToString() == k.Split('=')[1], "filter " + k + " shows " + El<ListBox>("List").Items.Count); }
+            Check(((Entry)El<ListBox>("List").Items[0]).Title == "GitHub", "favorites come first");
+            Menu("menu-filter", m => Do("FilterMenu", m)); Menu("menu-login", m => Do("RowMenu", m, some[3])); Menu("menu-card", m => Do("RowMenu", m, some[5])); Menu("menu-note", m => Do("RowMenu", m, some[7]));
+            vault.Save(many);
             Do("Show", "Settings"); Shot("settings");
+            Check(win.Height <= 672, theme + " settings are " + win.Height + " high, too tall for a 1080p laptop at 150%");
+            set.BackupFolder = @"G:\My Drive\GhostKey backups"; Do("BackedUp", set.BackupFolder, null); Do("BackedUp", set.BackupFolder, "The folder isn't there."); Shot("settings-backup"); Menu("menu-backup", m => Do("BackupMenu", m)); set.BackupFolder = null;
             set.Key = new Hotkey { Vk = 0xAB, Mods = 15, Presses = 1 }; Do("Show", "Settings"); Shot("settings-combo");
             set.Key = new Hotkey { Vk = 0x47, Scan = 0x22, Presses = 1 }; Do("Show", "Settings"); Shot("settings-warning");
             Do("CaptureKey"); Shot("settings-capture");
@@ -200,6 +222,10 @@ static class Shots
             El<Button>("BackBtn").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent)); Wait(100);
             Check(El<ListBox>("List").Items.Count == many.Count, "the list is empty after changing the look");
         }
+        // Hiding in the middle of a key press, which is when Enter does it, and no way back to a cleared password.
+        El<TextBox>("Search").BeginChange(); El<TextBox>("EPwShown").BeginChange(); Do("Hide"); El<TextBox>("EPwShown").EndChange(); El<TextBox>("Search").EndChange();
+        Do("Show", "Edit"); El<TextBox>("EPwShown").Text = "secret"; El<TextBox>("ENote").Text = "secret"; Do("Show", "List"); Wait(200);
+        foreach (var n in new[] { "EPwShown", "ENote" }) { El<TextBox>(n).Undo(); Check(El<TextBox>(n).Text == "", "undo brings back " + n); }
         win.Hide(); Check(!win.IsVisible, "hiding");
         File.Delete(vaultFile); File.Delete(vaultFile + ".bak");
         Console.WriteLine("Saved to " + dir);

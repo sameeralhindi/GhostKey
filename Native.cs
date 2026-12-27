@@ -53,6 +53,12 @@ static class Win
         return SendInput(2, new[] { down, up }, Marshal.SizeOf(typeof(INPUT))) == 2;
     }
 
+    static void Press(ushort vk)
+    {
+        ushort scan = (ushort)MapVirtualKey(vk, 0);
+        Send(new[] { new KeyEv(vk, scan, false, false), new KeyEv(vk, scan, false, true) });
+    }
+
     public static int ModsHeld()
     {
         Func<int, bool> on = vk => (GetAsyncKeyState(vk) & 0x8000) != 0;
@@ -136,8 +142,9 @@ static class Win
         SetWindowPos(h, IntPtr.Zero, i.work.L + (i.work.R - i.work.L - (r.R - r.L)) / 2, i.work.T + Math.Max(0, (i.work.B - i.work.T - (r.B - r.T)) / 4), 0, 0, 0x15);
     }
 
-    /// Types text into the target. Stops at once if another window comes to the front. Returns null or what went wrong.
-    public static string Type(IntPtr target, string text)
+    /// Types each field into the target, with Tab between them and Enter at the end if wanted.
+    /// Stops at once if another window comes to the front. Returns null or what went wrong.
+    public static string Type(IntPtr target, string[] fields, bool enter)
     {
         var sw = Stopwatch.StartNew();
         SetForegroundWindow(target);
@@ -147,12 +154,26 @@ static class Win
             Thread.Sleep(10);
         }
         Thread.Sleep(80); // let the program give focus back to its text box
-        foreach (char c in text)
+        const string left = "Another window came to the front, so typing stopped.";
+        for (int i = 0; i < fields.Length; i++)
         {
-            if (GetForegroundWindow() != target) return "Another window came to the front, so typing stopped.";
-            if (!SendChar(c)) return "Windows blocked the typing.";
-            Thread.Sleep(6); // some programs drop characters that arrive in one burst
+            if (i > 0)
+            {
+                if (GetForegroundWindow() != target) return left;
+                Press(0x09);
+                Thread.Sleep(120); // let the next box take focus
+            }
+            foreach (char c in fields[i])
+            {
+                if (GetForegroundWindow() != target) return left;
+                if (!SendChar(c)) return "Windows blocked the typing.";
+                Thread.Sleep(6); // some programs drop characters that arrive in one burst
+            }
         }
+        if (!enter) return null;
+        Thread.Sleep(60);
+        if (GetForegroundWindow() != target) return left;
+        Press(0x0D);
         return null;
     }
 
