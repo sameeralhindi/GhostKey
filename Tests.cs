@@ -1,0 +1,121 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+
+static class Tests
+{
+    static int n;
+    static void Ok(bool c, string what) { n++; if (!c) { Console.WriteLine("FAIL: " + what); Environment.Exit(1); } }
+
+    // Tests.exe [vault|taps]: the two halves are independent, so they can be run side by side
+    static void Main(string[] args)
+    {
+        if (args.Contains("taps")) { TapTests(); Console.WriteLine("taps OK, " + n + " checks"); return; }
+        string dir = Path.Combine(Path.GetTempPath(), "ghostkey-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try { VaultTests(Path.Combine(dir, "vault.ghost")); } finally { Directory.Delete(dir, true); }
+        if (args.Length == 0) TapTests();
+        Console.WriteLine("OK, " + n + " checks");
+    }
+
+    static void VaultTests(string p)
+    {
+        const string secret = "S3cr\u00e9t-\u0645\u0631\u062d\u0628\u0627-\U0001F511";
+        var v = Vault.Create(p, "Sam", "correct horse battery");
+        v.Save(new List<Entry> { new Entry { Title = "Mail", User = "sam@x", Password = secret } });
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var o = Vault.Open(p, " sAM ", "correct horse battery");
+        Console.WriteLine("unlock " + sw.ElapsedMilliseconds + " ms");
+        Ok(o != null && o.Entries.Single().Password == secret, "round trip, username case-insensitive");
+        Ok(Vault.Open(p, "Sam", "correct horse batterY") == null, "wrong password");
+        Ok(Vault.Open(p, "Sun", "correct horse battery") == null, "wrong username");
+        string raw = Encoding.UTF8.GetString(File.ReadAllBytes(p));
+        Ok(!raw.Contains("Mail") && !raw.Contains("sam@x") && !raw.Contains("S3cr"), "nothing readable in the file");
+
+        byte[] good = File.ReadAllBytes(p);
+        var spots = new[] { 12, 45, 60, good.Length - 1 };
+        var refused = spots.AsParallel().Select(at =>
+        {
+            var bad = (byte[])good.Clone(); bad[at] ^= 1; File.WriteAllBytes(p + at, bad);
+            return Vault.Open(p + at, "Sam", "correct horse battery") == null;
+        }).ToArray();
+        Ok(refused.All(x => x), "tampering is refused");
+        File.WriteAllBytes(p, new byte[5]);
+        try { Vault.Open(p, "Sam", "x"); Ok(false, "damaged file"); } catch (InvalidDataException) { }
+        File.WriteAllBytes(p, good);
+
+        try { Vault.Create(p, "a", "b"); Ok(false, "must not overwrite a vault"); } catch (IOException) { }
+        using (new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            try { o.Save(new List<Entry>()); Ok(false, "save on a held file"); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            Ok(o.Entries.Count == 1, "failed save keeps the list");
+        }
+        Ok(o.Check("sam", "correct horse battery") && !o.Check("sam", "no"), "check");
+        try { o.ChangeMaster("Sam", "abcdefghijk\uD83D"); Ok(false, "invalid text"); } catch (ArgumentException) { }
+        o.Save(o.Entries);
+        Ok(Vault.Open(p, "Sam", "correct horse battery") != null, "a failed change of login leaves the old one working");
+        try { v.Save(new List<Entry>()); Ok(false, "stale copy must not overwrite"); } catch (IOException) { }
+        o.ChangeMaster("Sam", "a brand new phrase");
+        Ok(Vault.Open(p, "Sam", "correct horse battery") == null, "old password dead");
+        Ok(Vault.Open(p + ".bak", "Sam", "correct horse battery") == null, "old password dead on the backup");
+        Ok(Vault.Open(p, "Sam", "a brand new phrase").Entries.Count == 1, "new password works");
+        File.Delete(p);
+        try { Vault.Create(p, "a", "b"); Ok(false, "must not start over beside a backup"); } catch (IOException) { }
+    }
+
+    static void TapTests()
+    {
+        const int F8 = 0x77, A = 0x41, Ctrl = 0xA2, Win = 0x5B;
+        // plain key x2
+        var r = new Rig(F8, 0, 2);
+        r.Tap(F8, 0); Ok(r.Fired == 0 && r.Sent == "", "first press waits");
+        r.Tap(F8, 200); Ok(r.Fired == 1 && r.Sent == "" && r.Passed == "", "second press fires, nothing leaks");
+        r.Tap(F8, 1000); r.T.Expire(); Ok(r.Fired == 1 && r.Sent == "77+77-", "lone press is replayed");
+        r.Clear(); r.Tap(F8, 3000); r.Tap(A, 3100); Ok(r.Sent == "77+77-41+" && r.Passed == "41-", "order kept when another key follows");
+        r.Tap(F8, 3200); Ok(r.Fired == 1, "other key resets the count");
+        // holding a key is one press
+        r = new Rig(F8, 0, 2);
+        r.Down(F8, 0); r.Down(F8, 100); r.Down(F8, 200); Ok(r.Fired == 0, "auto-repeat is not a press");
+        r.T.Expire(); r.Clear(); r.Down(F8, 500); Ok(r.Passed == "77+", "held key repeats normally after replay");
+        // x1 and x3
+        r = new Rig(F8, 0, 1); r.Tap(F8, 0); Ok(r.Fired == 1 && r.Passed == "", "single press");
+        r = new Rig(F8, 0, 3); r.Tap(F8, 0); r.Tap(F8, 200); Ok(r.Fired == 0, "two of three"); r.Tap(F8, 400); Ok(r.Fired == 1, "three of three");
+        // our own window: the key types normally
+        r = new Rig(A, 0, 1) { Own = true }; r.Tap(A, 0); Ok(r.Fired == 0 && r.Passed == "41+41-", "usable inside the app");
+        // Ctrl x2
+        r = new Rig(Ctrl, 0, 2); r.Tap(Ctrl, 0); r.Tap(Ctrl, 200); Ok(r.Fired == 1, "ctrl twice");
+        r = new Rig(Ctrl, 0, 2);
+        for (int i = 0; i < 2; i++) { r.Down(Ctrl, i * 200); r.Tap(0x43, i * 200 + 50); r.Up(Ctrl, i * 200 + 100); }
+        Ok(r.Fired == 0 && !r.Passed.Contains("E8"), "ctrl+c twice is not ctrl twice");
+        r = new Rig(Ctrl, 0, 2) { Mouse = true }; r.Tap(Ctrl, 0); r.Tap(Ctrl, 200); Ok(r.Fired == 0, "ctrl+click twice");
+        r = new Rig(Ctrl, 0, 2); r.Tap(Ctrl, 0); r.Tap(Ctrl, 900); Ok(r.Fired == 0, "too slow");
+        // Win x2: Start must not open, but a lone Win still opens it
+        r = new Rig(Win, 0, 2); r.Tap(Win, 0); r.Tap(Win, 200); Ok(r.Fired == 1 && r.Sent == "E8+E8-5B-E8+E8-5B-", "win twice is masked");
+        r = new Rig(Win, 0, 2); r.Tap(Win, 0); r.Clear(); r.T.Expire(); Ok(r.Sent == "5B+5B-", "lone win replayed");
+        r = new Rig(Win, 0, 2); r.Down(Win, 0); r.Up(Win, 80); r.Down(Win, 400); r.Up(Win, 540); Ok(r.Fired == 1, "slow second press still counts");
+        r = new Rig(Ctrl, 0, 2); r.Down(Ctrl, 0); r.Tap(A, 60); r.Tap(Ctrl, 5000); r.Tap(Ctrl, 5200); Ok(r.Fired == 1, "recovers from a missed release");
+        r = new Rig(0x47, 8, 1) { Mods = 8 }; r.Tap(0x47, 0); Ok(r.Fired == 1 && r.Sent == "E8+E8-", "win+g does not open Start");
+        // Ctrl+Shift+A x1, x2
+        r = new Rig(A, 3, 1) { Mods = 3 }; r.Tap(A, 0); Ok(r.Fired == 1 && r.Passed == "", "combination");
+        r.Mods = 1; r.Tap(A, 900); Ok(r.Fired == 1, "wrong modifiers");
+        r = new Rig(A, 3, 2) { Mods = 3 }; r.Tap(A, 0); r.Up(Ctrl, 50); r.Down(Ctrl, 100); r.Tap(A, 200); Ok(r.Fired == 1, "combination twice, modifiers released between");
+    }
+
+    class Rig
+    {
+        public Taps T; public int Fired, Mods; public string Sent = "", Passed = ""; public bool Own, Mouse; long now, due = long.MaxValue;
+        static string S(KeyEv e) { return e.Vk.ToString("X2") + (e.Up ? "-" : "+"); }
+        public Rig(int vk, int mods, int presses)
+        {
+            T = new Taps { Key = new Hotkey { Vk = vk, Mods = mods, Presses = presses }, Fire = () => Fired++, Timer = b => due = b ? now + Taps.Gap : long.MaxValue, ModsHeld = () => Mods, MouseUsed = () => Mouse };
+            T.Inject = l => { foreach (var e in l) Sent += S(e); };
+        }
+        void Ev(int vk, long t, bool up) { now = t; if (now >= due) T.Expire(); var e = new KeyEv(vk, 0, false, up); if (!T.On(e, t + 10000, Own)) Passed += S(e); }
+        public void Down(int vk, long t) { Ev(vk, t, false); }
+        public void Up(int vk, long t) { Ev(vk, t, true); }
+        public void Tap(int vk, long t) { Down(vk, t); Up(vk, t + 40); }
+        public void Clear() { Sent = Passed = ""; }
+    }
+}

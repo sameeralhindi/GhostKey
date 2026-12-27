@@ -1,0 +1,7 @@
+build/
+release/
+*.exe
+# never commit anyone's passwords or settings
+*.ghost
+*.ghost.*
+settings.json*

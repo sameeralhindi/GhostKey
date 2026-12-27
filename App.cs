@@ -1,0 +1,647 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Markup;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using Microsoft.Win32;
+
+[assembly: AssemblyTitle("GhostKey")]
+[assembly: AssemblyProduct("GhostKey")]
+[assembly: AssemblyDescription("Offline password manager")]
+[assembly: AssemblyVersion("2026.12.27.2")]
+[assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
+
+public class Settings
+{
+    public string User { get; set; }
+    public Hotkey Key { get; set; }
+    public int LockMinutes { get; set; }
+    public bool Dark { get; set; }
+    public bool Professional { get; set; } // the look; false is Fantasy
+    public Settings() { Key = new Hotkey { Vk = 0xA2, Scan = 0x1D, Presses = 2 }; LockMinutes = 15; }
+
+    public static Settings Load(string path)
+    {
+        foreach (var p in new[] { path, path + ".bak" }) try
+        {
+            var s = new JavaScriptSerializer().Deserialize<Settings>(File.ReadAllText(p));
+            if (s != null && s.Key != null && s.Key.Vk > 0 && s.Key.Vk < 256 && s.Key.Presses >= 1 && s.Key.Presses <= 3 && s.LockMinutes >= 0) return s;
+        }
+        catch (Exception) { } // missing or damaged settings: start from the defaults, the vault is a separate file
+        return new Settings();
+    }
+}
+
+class App
+{
+    static readonly string Dir = AppDomain.CurrentDomain.BaseDirectory;
+    static readonly string VaultPath = Path.Combine(Dir, "vault.ghost"), SettingsPath = Path.Combine(Dir, "settings.json");
+    static readonly string RunCommand = "\"" + Assembly.GetExecutingAssembly().Location + "\" --hidden";
+    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+
+    readonly Window win;
+    readonly IntPtr hwnd;
+    readonly Settings set;
+    readonly KeyWatcher keys;
+    readonly System.Windows.Forms.NotifyIcon tray;
+    Vault vault;
+    Entry editing;
+    IntPtr target;
+    string view;
+    bool busy, loading, deleteArmed, lockPending;
+    DateTime lastUse = DateTime.UtcNow;
+
+    T Get<T>(string name) where T : class { return (T)win.FindName(name); }
+    TextBlock Text(string name) { return Get<TextBlock>(name); }
+    TextBox Box(string name) { return Get<TextBox>(name); }
+    PasswordBox Pass(string name) { return Get<PasswordBox>(name); }
+    void Click(string name, Action a) { Get<Button>(name).Click += (s, e) => a(); }
+
+    [STAThread]
+    static void Main(string[] args)
+    {
+        string id;
+        using (var h = SHA256.Create()) id = "GhostKey-" + BitConverter.ToString(h.ComputeHash(Encoding.UTF8.GetBytes(Dir.ToLowerInvariant())), 0, 8);
+        bool first;
+        EventWaitHandle wake;
+        try { wake = new EventWaitHandle(false, EventResetMode.AutoReset, id, out first); }
+        catch (UnauthorizedAccessException) { MessageBox.Show("GhostKey is already running as administrator. Use its hotkey or tray icon.", "GhostKey"); return; }
+        if (!first) { wake.Set(); return; } // already running: ask that copy to show itself
+
+        var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        app.DispatcherUnhandledException += (s, e) => { MessageBox.Show(e.Exception.Message, "GhostKey", MessageBoxButton.OK, MessageBoxImage.Error); e.Handled = true; };
+        App me;
+        try { me = new App(); }
+        catch (Exception x) { MessageBox.Show("GhostKey couldn't start. " + Explain(x), "GhostKey", MessageBoxButton.OK, MessageBoxImage.Error); return; }
+        ThreadPool.RegisterWaitForSingleObject(wake, (o, t) => app.Dispatcher.BeginInvoke(new Action(() => me.Open(IntPtr.Zero))), null, -1, false);
+        if (!args.Contains("--hidden") || !File.Exists(VaultPath)) app.Dispatcher.BeginInvoke(new Action(() => me.Open(IntPtr.Zero)));
+        app.Run();
+        me.tray.Dispose();
+    }
+
+    /// A crash or a deleted file can leave only the backup; never mistake that for a first run.
+    static void Recover() { if (!File.Exists(VaultPath) && File.Exists(VaultPath + ".bak")) File.Copy(VaultPath + ".bak", VaultPath); }
+
+    App()
+    {
+        Recover();
+        set = Settings.Load(SettingsPath);
+
+        win = new Window();
+        Dress();
+        hwnd = new WindowInteropHelper(win).EnsureHandle();
+        int round = 2; Win.DwmSetWindowAttribute(hwnd, 33, ref round, 4); // Windows 11 rounded corners and shadow
+
+        WireWindow();
+        keys = new KeyWatcher(set.Key, front => win.Dispatcher.BeginInvoke(new Action(() => Open(front))));
+
+        System.Drawing.Icon icon;
+        using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("ghostkey.ico")) icon = new System.Drawing.Icon(s, System.Windows.Forms.SystemInformation.SmallIconSize);
+        tray = new System.Windows.Forms.NotifyIcon { Icon = icon, Visible = true, ContextMenuStrip = new System.Windows.Forms.ContextMenuStrip() };
+        tray.MouseClick += (s, e) => { if (e.Button == System.Windows.Forms.MouseButtons.Left) Open(IntPtr.Zero); };
+        tray.ContextMenuStrip.Items.Add("Open GhostKey", null, (s, e) => Open(IntPtr.Zero));
+        tray.ContextMenuStrip.Items.Add("Lock now", null, (s, e) => Lock());
+        tray.ContextMenuStrip.Items.Add("Exit", null, (s, e) => { if (busy) return; Lock(); Application.Current.Shutdown(); });
+        KeyChanged();
+
+        new DispatcherTimer(TimeSpan.FromSeconds(5), DispatcherPriority.Normal, (s, e) =>
+        {
+            // An open form is often filled in while working in another window, so there only being away from the PC counts.
+            var idle = view == "Edit" && win.IsVisible ? Win.Idle() : DateTime.UtcNow - lastUse;
+            if (vault != null && !busy && set.LockMinutes > 0 && idle > TimeSpan.FromMinutes(set.LockMinutes)) Lock();
+        }, win.Dispatcher).Start();
+        SystemEvents.SessionSwitch += (s, e) => { if (e.Reason == SessionSwitchReason.SessionLock) win.Dispatcher.BeginInvoke(new Action(Lock)); };
+        SystemEvents.PowerModeChanged += (s, e) => { if (e.Mode == PowerModes.Suspend) win.Dispatcher.Invoke(new Action(Lock)); };
+    }
+
+    /// Puts the chosen look on the one window. Both looks have the same named controls, so nothing else needs to know which is on.
+    void Dress()
+    {
+        Window look;
+        using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream(set.Professional ? "Professional.xaml" : "Fantasy.xaml")) look = (Window)XamlReader.Load(s);
+        var content = look.Content; look.Content = null;
+        win.Content = null;
+        win.Resources = look.Resources;
+        foreach (var p in new[] { FrameworkElement.WidthProperty, Control.FontFamilyProperty, Control.FontSizeProperty, FrameworkElement.UseLayoutRoundingProperty, TextOptions.TextFormattingModeProperty,
+            Window.TitleProperty, Window.WindowStyleProperty, Window.ResizeModeProperty, Window.ShowInTaskbarProperty, Window.TopmostProperty })
+            if (!Equals(win.GetValue(p), look.GetValue(p))) win.SetValue(p, look.GetValue(p));
+        win.SetResourceReference(Control.BackgroundProperty, "Page"); win.SetResourceReference(Control.ForegroundProperty, "Ink");
+        NameScope.SetNameScope(win, NameScope.GetNameScope(look));
+        win.Content = content;
+        look.Close();
+        Theme();
+        Wire();
+    }
+
+    void ChangeLook(bool professional)
+    {
+        if (busy || set.Professional == professional) return;
+        ClearFields(); Get<ListBox>("List").ItemsSource = null; // the old controls must not keep any passwords
+        set.Professional = professional;
+        Dress();
+        SaveSettings();
+        Show("Settings");
+        foreach (RadioButton b in Get<StackPanel>("Look").Children) if (b.IsChecked == true) b.Focus();
+    }
+
+    void WireWindow()
+    {
+        win.PreviewMouseMove += (s, e) => lastUse = DateTime.UtcNow;
+        win.PreviewKeyDown += OnKey;
+        win.Closing += (s, e) => { e.Cancel = true; Hide(); }; // Alt+F4 hides; Exit is in the tray menu
+        // A half-typed entry or setting stays up while the user looks something up in another window.
+        win.Deactivated += (s, e) =>
+        {
+            if (view == "Settings") KeyChanged(); // stop waiting for a hotkey: the next key belongs to another program
+            if (!busy && (view == "List" || view == "Unlock")) Hide();
+        };
+    }
+
+    void Wire()
+    {
+        Click("CloseBtn", Hide); Click("HideBtn", Hide); Click("LockBtn", Lock); Click("BackBtn", Back);
+        Click("AddBtn", () => Edit(null)); Click("EmptyAdd", () => Edit(null)); Click("SettingsBtn", () => Show("Settings"));
+        Click("SetupBtn", Setup); Click("UnlockBtn", Unlock); Click("SaveBtn", SaveEntry); Click("DelBtn", DeleteEntry);
+        Click("Eye", () => Reveal(Box("EPwShown").Visibility != Visibility.Visible));
+        Click("MasterBtn", () => Show("Setup"));
+        Click("FolderBtn", () => Process.Start("explorer.exe", "/select,\"" + VaultPath + "\""));
+        Click("KeyBtn", CaptureKey);
+
+        foreach (var n in new[] { "Sky", "Bar", "Foot" }) if (win.FindName(n) != null) Get<Border>(n).MouseLeftButtonDown += (s, e) => { if (e.ButtonState == MouseButtonState.Pressed) win.DragMove(); };
+        foreach (var n in new[] { "SetupErr", "UnlockErr", "EditErr", "KeyNote" }) Text(n).SizeChanged += (s, e) => Fit(); // a message that wraps makes room for itself
+        Pass("NewPw").PasswordChanged += (s, e) => Meter();
+        var search = Box("Search");
+        search.TextChanged += (s, e) => { Text("SearchHint").Visibility = search.Text == "" ? Visibility.Visible : Visibility.Collapsed; Fill(); };
+
+        var list = Get<ListBox>("List");
+        list.AddHandler(ButtonBase.ClickEvent, new RoutedEventHandler((s, e) => Edit((Entry)((FrameworkElement)e.OriginalSource).DataContext)));
+        Entry pressed = null;
+        list.PreviewMouseLeftButtonDown += (s, e) => pressed = Under(e);
+        list.MouseLeftButtonUp += (s, e) => { var x = Under(e); if (x != null && x == pressed) TypeOut(x.Password); pressed = null; };
+        list.GotKeyboardFocus += (s, e) => { var row = e.NewFocus as ListBoxItem; if (row != null) row.IsSelected = true; }; // so Enter and the menu key work on a row reached with Tab
+        list.PreviewMouseRightButtonDown += (s, e) => list.SelectedItem = Under(e);
+        list.ContextMenuOpening += (s, e) => { if (list.SelectedItem == null) e.Handled = true; };
+        Get<MenuItem>("MPass").Click += (s, e) => TypeOut(((Entry)list.SelectedItem).Password);
+        Get<MenuItem>("MUser").Click += (s, e) => TypeOut(((Entry)list.SelectedItem).User);
+        Get<MenuItem>("MEdit").Click += (s, e) => Edit((Entry)list.SelectedItem);
+
+        foreach (RadioButton r in Get<StackPanel>("Presses").Children) { var b = r; b.Checked += (s, e) => { if (loading) return; set.Key = With(set.Key, int.Parse((string)b.Tag)); keys.Key = set.Key; SaveSettings(); KeyChanged(); }; }
+        foreach (RadioButton r in Get<StackPanel>("LockAfter").Children) { var b = r; b.Checked += (s, e) => { if (loading) return; set.LockMinutes = int.Parse((string)b.Tag); SaveSettings(); }; }
+        foreach (RadioButton r in Get<StackPanel>("Look").Children) { var b = r; b.Checked += (s, e) => { if (!loading) win.Dispatcher.BeginInvoke(new Action(() => ChangeLook((string)b.Tag == "Professional"))); }; } // later: the click is still inside the controls being replaced
+        var dark = Get<CheckBox>("Dark"); dark.Click += (s, e) => { set.Dark = dark.IsChecked == true; Theme(); SaveSettings(); };
+        var start = Get<CheckBox>("Startup");
+        start.Click += (s, e) =>
+        {
+            using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
+                if (start.IsChecked == true) k.SetValue("GhostKey", RunCommand);
+                else k.DeleteValue("GhostKey", false);
+        };
+    }
+
+    static Entry Under(MouseEventArgs e)
+    {
+        var d = e.OriginalSource as DependencyObject;
+        while (d != null && !(d is ListBoxItem)) d = VisualTreeHelper.GetParent(d);
+        return d == null ? null : (Entry)((ListBoxItem)d).DataContext;
+    }
+
+    // ---- showing, hiding, moving between views
+
+    void Open(IntPtr front)
+    {
+        if (busy) return;
+        if (!win.IsVisible)
+        {
+            if (vault == null) Recover();
+            target = Win.IsTarget(front) ? front : IntPtr.Zero;
+            Show(vault != null ? "List" : File.Exists(VaultPath) ? "Unlock" : "Setup");
+            Win.Place(hwnd, front == IntPtr.Zero ? Win.GetForegroundWindow() : front);
+            Rise();
+            win.Show();
+        }
+        else if (Win.IsTarget(front)) { target = front; if (view == "List") Status(); }
+        lastUse = DateTime.UtcNow;
+        Win.Activate(hwnd);
+        win.Activate();
+        FocusFirst();
+    }
+
+    void Hide()
+    {
+        keys.Capture(null);
+        win.Hide();
+        ClearFields(); // no secrets left sitting in hidden text boxes
+    }
+
+    void Lock()
+    {
+        lockPending = busy;
+        if (busy) return;
+        if (vault != null) vault.Lock();
+        vault = null;
+        Get<ListBox>("List").ItemsSource = null;
+        Hide();
+    }
+
+    /// Catches up on what happened while busy: a request to lock, or the user moving to another program.
+    void Settle()
+    {
+        if (lockPending) Lock();
+        else if (win.IsVisible && (view == "List" || view == "Unlock") && !Win.IsOurs(Win.GetForegroundWindow())) Hide();
+    }
+
+    void Back() { Show(view == "Setup" ? "Settings" : "List"); }
+
+    void ClearFields()
+    {
+        foreach (var n in new[] { "Pw", "CurrentPw", "NewPw", "NewPw2", "EPw" }) Pass(n).Clear();
+        foreach (var n in new[] { "EPwShown", "ETitle", "EUser", "Search" }) Box(n).Clear();
+        editing = null;
+    }
+
+    void Show(string v)
+    {
+        keys.Capture(null);
+        ClearFields();
+        view = v;
+        foreach (var n in new[] { "Setup", "Unlock", "List", "Edit", "Settings" })
+            ((FrameworkElement)win.FindName(n + "View")).Visibility = n == v ? Visibility.Visible : Visibility.Collapsed;
+        bool open = vault != null, sub = open && v != "List";
+        Get<Button>("BackBtn").Visibility = sub ? Visibility.Visible : Visibility.Collapsed;
+        ((UIElement)win.FindName("Logo")).Visibility = sub ? Visibility.Collapsed : Visibility.Visible;
+        Get<Border>("Bar").Visibility = v == "List" ? Visibility.Collapsed : Visibility.Visible; // the list starts with the search line
+        Text("Head").Text = v == "Settings" ? "Settings" : v == "Edit" ? "Add password" : v == "Setup" && open ? "Master login" : "GhostKey";
+
+        if (!set.Professional) // the landscape behind the header, larger when there is little else on the screen
+        {
+            Get<Image>("Scene").SetResourceReference(Image.SourceProperty, v == "Unlock" ? "Gate" : v == "List" || v == "Setup" && !open ? "Valley" : "Ridge");
+            Get<StackPanel>("SetupView").Margin = new Thickness(28, open ? 60 : 112, 28, 44);
+        }
+
+        if (v == "Setup")
+        {
+            Text("SetupErr").Text = "";
+            Text("SetupTitle").Text = open ? "Change your master login" : "Create your master login";
+            Get<StackPanel>("CurrentRow").Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+            Get<Button>("SetupBtn").Content = open ? "Change master login" : "Create vault";
+            Box("NewUser").Text = set.User ?? "";
+            Meter();
+        }
+        if (v == "Unlock") { Text("UnlockErr").Text = ""; Box("User").Text = set.User ?? ""; }
+        if (v == "List") { Fill(); Status(); }
+        if (v == "Settings") LoadSettings();
+        Fit();
+        if (win.IsVisible) FocusFirst();
+    }
+
+    /// The list shows up to 9 rows, then scrolls. Every other view is as tall as what is in it.
+    void Fit()
+    {
+        if (view == null) return;
+        var v = (FrameworkElement)win.FindName(view + "View");
+        if (view != "List") v.Measure(new Size(win.Width, double.PositiveInfinity));
+        Func<string, double> size = k => (double)win.FindResource(k);
+        int rows = vault == null ? 0 : vault.Entries.Count; // not the search result, so the window holds still while typing
+        win.Height = view == "List" ? (rows == 0 ? size("EmptyHeight") : size("ListFrame") + size("RowHeight") * Math.Max(3, Math.Min(9, rows))) : Get<Border>("Bar").Height + Math.Ceiling(v.DesiredSize.Height);
+    }
+
+    /// Fades the content in as the pop-up opens. Hiding never waits for it.
+    void Rise()
+    {
+        if (!SystemParameters.ClientAreaAnimation) return;
+        var g = Get<Grid>("Views"); var t = new TranslateTransform();
+        Func<double, double, DoubleAnimation> to = (a, b) => new DoubleAnimation(a, b, TimeSpan.FromMilliseconds(120)) { EasingFunction = new CubicEase(), FillBehavior = FillBehavior.Stop };
+        g.RenderTransform = t;
+        g.BeginAnimation(UIElement.OpacityProperty, to(0, 1));
+        t.BeginAnimation(TranslateTransform.YProperty, to(8, 0));
+    }
+
+    void FocusFirst()
+    {
+        Control c = view == "Setup" ? (vault != null ? (Control)Pass("CurrentPw") : Box("NewUser"))
+            : view == "Unlock" ? (Box("User").Text == "" ? (Control)Box("User") : Pass("Pw"))
+            : view == "List" ? Box("Search") : view == "Edit" ? Box("ETitle") : null;
+        if (c != null) win.Dispatcher.BeginInvoke(new Action(() => c.Focus()), DispatcherPriority.Input);
+    }
+
+    void OnKey(object s, KeyEventArgs e)
+    {
+        lastUse = DateTime.UtcNow;
+        bool ctrl = Keyboard.Modifiers == ModifierKeys.Control;
+        if (e.Key == Key.Escape) { if (vault != null && view != "List") Back(); else Hide(); e.Handled = true; }
+        else if (e.Key == Key.Enter && !(Keyboard.FocusedElement is Button))
+        {
+            if (view == "Setup") Setup();
+            else if (view == "Unlock") Unlock();
+            else if (view == "Edit") SaveEntry();
+            else if (view == "List" && Get<ListBox>("List").SelectedItem != null) TypeOut(((Entry)Get<ListBox>("List").SelectedItem).Password);
+            else return;
+            e.Handled = true;
+        }
+        else if (view == "List" && !Get<ListBox>("List").IsKeyboardFocusWithin && (e.Key == Key.Down || e.Key == Key.Up)) // inside the list, WPF moves focus and selection together
+        {
+            var l = Get<ListBox>("List");
+            if (l.Items.Count > 0) { l.SelectedIndex = Math.Max(0, Math.Min(l.Items.Count - 1, l.SelectedIndex + (e.Key == Key.Down ? 1 : -1))); l.ScrollIntoView(l.SelectedItem); }
+            e.Handled = true;
+        }
+        else if (ctrl && e.Key == Key.N && view == "List") { Edit(null); e.Handled = true; }
+        else if (ctrl && e.Key == Key.L && vault != null) { Lock(); e.Handled = true; }
+    }
+
+    // ---- master login
+
+    /// 0 (too short) to 4, from length and variety only. It can't spot common words, so the label says what it measures.
+    internal static int Strength(string p)
+    {
+        if (p.Length < 10) return 0;
+        int pool = (p.Any(c => c >= 'a' && c <= 'z') ? 26 : 0) + (p.Any(c => c >= 'A' && c <= 'Z') ? 26 : 0) + (p.Any(c => c >= '0' && c <= '9') ? 10 : 0) + (p.Any(c => c < '0' || c > 'z' || c > '9' && c < 'A' || c > 'Z' && c < 'a') ? 32 : 0);
+        int fresh = p.Where((c, i) => i == 0 || Math.Abs(c - p[i - 1]) > 1).Count(); // "aaaa" and "1234" add next to nothing
+        double bits = Math.Min(fresh, p.Distinct().Count() * 2) * Math.Log(pool, 2);
+        return bits < 45 ? 1 : bits < 65 ? 2 : bits < 90 ? 3 : 4;
+    }
+
+    void Meter()
+    {
+        int n = Pass("NewPw").SecurePassword.Length, level = Strength(Pass("NewPw").Password), i = 0;
+        foreach (Border b in Get<UniformGrid>("Meter").Children) b.SetResourceReference(Border.BackgroundProperty, i++ >= level ? "Line" : level == 1 ? "Bad" : level == 2 ? "Warn" : "Good");
+        Text("MeterText").Text = n == 0 ? "Longer is stronger" : level == 0 ? n == 9 ? "1 more character" : 10 - n + " more characters" : "Length and variety: " + new[] { "weak", "fair", "good", "strong" }[level - 1];
+    }
+
+    async void Setup()
+    {
+        if (busy) return;
+        var err = Text("SetupErr");
+        string user = Box("NewUser").Text.Trim(), pw = Pass("NewPw").Password, cur = Pass("CurrentPw").Password;
+        err.Text = user == "" ? "Enter a username." : pw.Length < 10 ? "The master password needs at least 10 characters." : pw != Pass("NewPw2").Password ? "The two master passwords don't match." : "";
+        if (err.Text != "") return;
+        bool backupToo = true; var v = vault; string oldUser = set.User ?? "";
+        bool done = await Work("SetupBtn", err, () =>
+        {
+            if (v == null) { v = Vault.Create(VaultPath, user, pw); return null; }
+            if (!v.Check(oldUser, cur)) return "The current master password is wrong.";
+            backupToo = v.ChangeMaster(user, pw);
+            return null;
+        });
+        if (!done) { Settle(); return; }
+        vault = v; set.User = user; SaveSettings();
+        Show("List");
+        if (!backupToo) tray.ShowBalloonTip(5000, "GhostKey", "Master login changed, but vault.ghost.bak still opens with the old one until you next save an entry.", System.Windows.Forms.ToolTipIcon.Warning);
+        Settle();
+    }
+
+    async void Unlock()
+    {
+        if (busy) return;
+        string user = Box("User").Text.Trim(), pw = Pass("Pw").Password;
+        Vault v = null;
+        bool done = await Work("UnlockBtn", Text("UnlockErr"), () =>
+        {
+            if ((v = Vault.Open(VaultPath, user, pw)) != null) return null;
+            try
+            {
+                var b = Vault.Open(VaultPath + ".bak", user, pw);
+                if (b != null) { b.Lock(); return "This login only opens the previous version, vault.ghost.bak. The main file is damaged, or its login was changed."; }
+            }
+            catch (Exception) { } // no usable backup
+            return "Wrong username or master password.";
+        });
+        if (!done) { Pass("Pw").Clear(); Pass("Pw").Focus(); Settle(); return; }
+        vault = v;
+        if (set.User != user) { set.User = user; SaveSettings(); }
+        Show("List");
+        Settle();
+    }
+
+    /// Runs slow work off the window's thread. The work returns null or an error message.
+    async Task<bool> Work(string button, TextBlock err, Func<string> work)
+    {
+        var b = Get<Button>(button); object label = b.Content;
+        busy = true; b.IsEnabled = false; b.Content = "Working…"; err.Text = "";
+        try { err.Text = await Task.Run(() => { try { return work(); } catch (Exception x) { return Explain(x); } }) ?? ""; }
+        finally { busy = false; b.IsEnabled = true; b.Content = label; lastUse = DateTime.UtcNow; }
+        return err.Text == "";
+    }
+
+    static string Explain(Exception x)
+    {
+        if (x is InvalidDataException) return "The vault file is damaged. The previous version is next to it as vault.ghost.bak.";
+        if (x is UnauthorizedAccessException) return "Windows won't let GhostKey write to its folder. Move GhostKey to a folder you own, such as Documents.";
+        return x.Message;
+    }
+
+    // ---- the list
+
+    void Fill()
+    {
+        if (vault == null) return;
+        string q = Box("Search").Text.Trim();
+        Func<string, bool> has = t => (t ?? "").IndexOf(q, StringComparison.CurrentCultureIgnoreCase) >= 0;
+        var items = vault.Entries.Where(e => has(e.Title) || has(e.User)).OrderBy(e => e.Title, StringComparer.CurrentCultureIgnoreCase).ToList();
+        var l = Get<ListBox>("List");
+        l.ItemsSource = items;
+        l.SelectedIndex = q != "" && items.Count > 0 ? 0 : -1;
+        bool none = vault.Entries.Count == 0;
+        Get<StackPanel>("Empty").Visibility = items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        Text("EmptyTitle").Text = none ? "No passwords yet" : "No match";
+        Text("EmptyText").Text = none ? "Add one, then click any password box and press" : "Nothing is saved under that name.";
+        Get<Button>("EmptyAdd").Visibility = Get<Viewbox>("EmptyKeys").Visibility = none ? Visibility.Visible : Visibility.Collapsed;
+        if (none) Get<Viewbox>("EmptyKeys").Child = Caps(Times());
+    }
+
+    string Times() { return new[] { " once", " twice", " 3 times" }[set.Key.Presses - 1]; }
+    string Presses() { return "press " + Win.KeyName(set.Key) + Times(); }
+
+    /// The hotkey drawn as keycaps, with a few words after them.
+    StackPanel Caps(string after)
+    {
+        var p = new StackPanel { Orientation = Orientation.Horizontal };
+        Action<string> word = t => { var b = new TextBlock { Text = t, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 6, 2) }; b.SetResourceReference(TextBlock.ForegroundProperty, "Muted"); p.Children.Add(b); };
+        foreach (var k in Win.KeyName(set.Key).Split(new[] { " + " }, StringSplitOptions.None))
+        {
+            if (p.Children.Count > 0) word("+");
+            p.Children.Add(new ContentControl { Content = k, Style = (Style)win.FindResource("KeyCap") });
+        }
+        word(after.Trim());
+        return p;
+    }
+
+    void Status(string problem = null)
+    {
+        var t = Text("Status");
+        t.SetResourceReference(TextBlock.ForegroundProperty, problem == null ? "Muted" : "Bad");
+        bool none = vault == null || vault.Entries.Count == 0; // the empty list already explains what to do
+        t.Text = problem ?? (none ? "" : target == IntPtr.Zero ? "Click a password box, then " + Presses() : "Types into " + Win.Title(target));
+        var icon = Get<Image>("TargetIcon");
+        icon.Source = problem == null && !none && target != IntPtr.Zero ? Win.ProgramIcon(target) : null;
+        icon.Visibility = icon.Source == null ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    async void TypeOut(string text)
+    {
+        if (busy) return;
+        if (string.IsNullOrEmpty(text)) { Status("Nothing is saved there for this entry."); return; }
+        if (!Win.IsTarget(target)) { Status("Click the password box first, then " + Presses() + "."); return; }
+        if (Win.RunsAboveUs(target)) { Status("That window runs as administrator, so Windows blocks typing into it. Exit GhostKey from the tray, then run it as administrator."); return; }
+        IntPtr to = target;
+        busy = true;
+        string problem;
+        try
+        {
+            Win.Activate(to);
+            Hide();
+            problem = await Task.Run(() => Win.Type(to, text));
+        }
+        finally { busy = false; lastUse = DateTime.UtcNow; }
+        if (problem != null) tray.ShowBalloonTip(5000, "GhostKey", problem, System.Windows.Forms.ToolTipIcon.Warning);
+        Settle();
+    }
+
+    // ---- add / edit / delete
+
+    void Edit(Entry e)
+    {
+        Show("Edit");
+        editing = e;
+        Text("Head").Text = e == null ? "Add password" : "Edit password";
+        Text("EditErr").Text = "";
+        Box("ETitle").Text = e == null ? "" : e.Title;
+        Box("EUser").Text = e == null ? "" : e.User;
+        Reveal(false); // before loading: hiding copies the shown box over the password
+        Pass("EPw").Password = e == null ? "" : e.Password;
+        deleteArmed = false;
+        Get<Button>("DelBtn").Content = "Delete";
+        Get<Button>("DelBtn").Visibility = e == null ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    void Reveal(bool on)
+    {
+        var p = Pass("EPw"); var t = Box("EPwShown"); var eye = Get<Button>("Eye");
+        if (on) t.Text = p.Password;
+        else if (t.Visibility == Visibility.Visible) { p.Password = t.Text; t.Clear(); }
+        t.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+        p.Visibility = on ? Visibility.Collapsed : Visibility.Visible;
+        string label = on ? "Hide password" : "Show password";
+        eye.Content = on ? "\uED1A" : "\uE7B3"; eye.ToolTip = label;
+        System.Windows.Automation.AutomationProperties.SetName(eye, label);
+    }
+
+    void SaveEntry()
+    {
+        var e = new Entry { Title = Box("ETitle").Text.Trim(), User = Box("EUser").Text.Trim(), Password = Box("EPwShown").Visibility == Visibility.Visible ? Box("EPwShown").Text : Pass("EPw").Password };
+        if (e.Title == "" || e.Password == "") { Text("EditErr").Text = e.Title == "" ? "Give it a name." : "Enter the password."; return; }
+        Store(vault.Entries.Where(x => x != editing).Concat(new[] { e }).ToList());
+    }
+
+    void DeleteEntry()
+    {
+        if (!deleteArmed) { deleteArmed = true; Get<Button>("DelBtn").Content = "Click again to delete"; return; }
+        Store(vault.Entries.Where(x => x != editing).ToList());
+    }
+
+    void Store(List<Entry> list)
+    {
+        try { vault.Save(list); }
+        catch (Exception x) { Text("EditErr").Text = "Not saved. " + Explain(x); return; }
+        Show("List");
+    }
+
+    // ---- settings
+
+    static Hotkey With(Hotkey k, int presses) { return new Hotkey { Vk = k.Vk, Scan = k.Scan, Ext = k.Ext, Mods = k.Mods, Presses = presses }; }
+
+    void LoadSettings()
+    {
+        loading = true;
+        foreach (RadioButton r in Get<StackPanel>("Presses").Children) r.IsChecked = (string)r.Tag == set.Key.Presses.ToString();
+        foreach (RadioButton r in Get<StackPanel>("LockAfter").Children) r.IsChecked = (string)r.Tag == set.LockMinutes.ToString();
+        foreach (RadioButton r in Get<StackPanel>("Look").Children) r.IsChecked = (string)r.Tag == (set.Professional ? "Professional" : "Fantasy");
+        Get<CheckBox>("Dark").IsChecked = set.Dark;
+        using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) Get<CheckBox>("Startup").IsChecked = k != null && RunCommand.Equals(k.GetValue("GhostKey") as string, StringComparison.OrdinalIgnoreCase);
+        var v = Assembly.GetExecutingAssembly().GetName().Version;
+        Text("About").Text = string.Format("GhostKey {0}.{1}.{2}.{3:00}  ·  Created by Wahaj x Sameer", v.Major, v.Minor, v.Build, v.Revision);
+        loading = false;
+        KeyChanged();
+    }
+
+    void CaptureKey()
+    {
+        var kb = Get<Button>("KeyBtn");
+        kb.Content = "Press a key…"; kb.SetResourceReference(Control.BorderBrushProperty, "Accent"); kb.BorderThickness = new Thickness(2);
+        System.Windows.Automation.AutomationProperties.SetName(kb, "Press a key");
+        var n = Text("KeyNote"); n.SetResourceReference(TextBlock.ForegroundProperty, "Muted"); n.Text = "Waiting for a key. To keep the current one, click Back.";
+        keys.Capture(k => win.Dispatcher.BeginInvoke(new Action(() =>
+        {
+            set.Key = With(k, set.Key.Presses);
+            keys.Key = set.Key;
+            SaveSettings();
+            KeyChanged();
+        })));
+    }
+
+    void KeyChanged()
+    {
+        keys.Capture(null); // picking "Twice" while it waits for a key must not leave it waiting unseen
+        var kb = Get<Button>("KeyBtn");
+        kb.SetResourceReference(Control.BorderBrushProperty, "Edge"); kb.BorderThickness = new Thickness(1);
+        kb.Content = new Viewbox { StretchDirection = StretchDirection.DownOnly, Child = new TextBlock { Text = Win.KeyName(set.Key) } };
+        System.Windows.Automation.AutomationProperties.SetName(kb, "Hotkey: " + Win.KeyName(set.Key) + ". Change");
+        string s = "GhostKey: " + Presses();
+        tray.Text = s.Length > 63 ? s.Substring(0, 63) : s;
+        // Keys used for writing: letters, digits, punctuation, numpad, space, Enter, Tab, Backspace, Delete, arrows.
+        int vk = set.Key.Vk;
+        bool writing = (set.Key.Mods & ~2) == 0 && (vk >= 0x30 && vk <= 0x5A || vk >= 0x60 && vk <= 0x6F || vk >= 0xBA && vk <= 0xE2 || vk >= 0x20 && vk <= 0x28 || vk == 0x2E || vk == 8 || vk == 9 || vk == 13);
+        var n = Text("KeyNote");
+        n.SetResourceReference(TextBlock.ForegroundProperty, writing ? "Bad" : "Muted");
+        n.Text = !writing ? "Click the key button, then press any key or combination."
+            : set.Key.Presses == 1 ? "This key will stop working for normal typing. Choose 2 or 3 presses, or another key."
+            : "You use this key for typing, so GhostKey may pop up while you write.";
+    }
+
+    void SaveSettings()
+    {
+        try { Vault.WriteSafe(SettingsPath, Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(set))); }
+        catch (Exception x) { MessageBox.Show(win, "Settings were not saved. " + Explain(x) + (set.User == null ? "" : "\n\nYour username is: " + set.User), "GhostKey"); }
+    }
+
+    void Theme()
+    {
+        var c = set.Professional
+            ? set.Dark
+            ? "Page=#1C1D1F Panel=#232427 Ink=#EDEEF0 Muted=#A3A6AB Line=#34363A Edge=#7E8187 Hover=#14FFFFFF Accent=#EDEEF0 OnAccent=#1C1D1F OnAccentMuted=#55585E Good=#5DB075 Warn=#D9A441 Bad=#FF8F85"
+            : "Page=#FCFCFC Panel=#F5F5F6 Ink=#1A1B1D Muted=#5D6066 Line=#E3E4E6 Edge=#85888E Hover=#0D000000 Accent=#1A1B1D OnAccent=#FFFFFF OnAccentMuted=#B9BCC2 Good=#2A7D46 Warn=#A86500 Bad=#B3261E"
+            : set.Dark
+            ? "Page=#12201F Panel=#091314 Well=#0B1617 Ink=#F1EBD9 Muted=#A9B8AF Line=#294040 Edge=#76908A Hover=#12DDEBDD Accent=#E8B65A OnBrass=#231704 OnAccent=#231704 OnAccentMuted=#4A3510 Lamp=#6E4C1A GlowEdge=#A87C35 Frame=#6F6240 Good=#7DBB86 Warn=#E39A4C Bad=#FF9D88"
+            : "Page=#F2EDDD Panel=#CBD7C7 Well=#FBF8EE Ink=#1F302D Muted=#4C5E58 Line=#D3D2BC Edge=#5F7167 Hover=#141F4A40 Accent=#8A5710 OnBrass=#2B1B03 OnAccent=#FFF8E4 OnAccentMuted=#F3DFB4 Lamp=#FFD27A GlowEdge=#D9A345 Frame=#B39A62 Good=#3A7A4B Warn=#A35F00 Bad=#A62D1C";
+        foreach (var p in c.Split(' ')) { var kv = p.Split('='); var b = new SolidColorBrush((Color)ColorConverter.ConvertFromString(kv[1])); b.Freeze(); win.Resources[kv[0]] = b; }
+        if (set.Professional) return;
+        Func<string, Color> of = k => ((SolidColorBrush)win.Resources[k]).Color;
+        Func<Color, byte, Color> thin = (x, a) => Color.FromArgb(a, x.R, x.G, x.B);
+        // Lantern light on the chosen row: brightest at the flame, gone by the far end.
+        var glow = new RadialGradientBrush { Center = new Point(0.05, 0.5), GradientOrigin = new Point(0.05, 0.5), RadiusX = 1, RadiusY = 3 };
+        glow.GradientStops.Add(new GradientStop(of("Lamp"), 0)); glow.GradientStops.Add(new GradientStop(thin(of("Lamp"), 150), 0.35)); glow.GradientStops.Add(new GradientStop(thin(of("Lamp"), 60), 1));
+        glow.Freeze(); win.Resources["Glow"] = glow;
+        var brass = new LinearGradientBrush((Color)ColorConverter.ConvertFromString("#F3CB78"), (Color)ColorConverter.ConvertFromString("#DDA244"), 90); brass.Freeze(); win.Resources["Brass"] = brass;
+        foreach (var n in new[] { "Valley", "Gate", "Ridge", "Wood" })
+            using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream((set.Dark ? "night-" : "dawn-") + n.ToLowerInvariant() + ".png"))
+            {
+                var i = new BitmapImage(); i.BeginInit(); i.CacheOption = BitmapCacheOption.OnLoad; i.StreamSource = s; i.EndInit(); i.Freeze();
+                win.Resources[n] = i;
+            }
+    }
+}

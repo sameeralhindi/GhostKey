@@ -1,0 +1,183 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Web.Script.Serialization;
+
+public class Entry
+{
+    public string Title { get; set; }
+    public string User { get; set; }
+    public string Password { get; set; }
+    [ScriptIgnore] public string Initial { get { return string.IsNullOrEmpty(Title) ? "?" : char.IsSurrogate(Title[0]) ? Title.Substring(0, 2) : Title.Substring(0, 1).ToUpper(); } }
+    [ScriptIgnore] public string Sub { get { return string.IsNullOrEmpty(User) ? "No username" : User; } }
+}
+
+// File: "GHOST1" | iterations (4) | salt (32) | iv (16) | AES-256-CBC ciphertext | HMAC-SHA256 of everything before it (32)
+// Key: PBKDF2-HMAC-SHA512(username \0 password) -> 64 bytes: first half encrypts, second half authenticates.
+public class Vault
+{
+    const int Iterations = 300000, SaltLen = 32, IvLen = 16, MacLen = 32;
+    static readonly byte[] Magic = Encoding.ASCII.GetBytes("GHOST1");
+    static readonly int Head = Magic.Length + 4 + SaltLen + IvLen;
+
+    readonly string path;
+    byte[] key, salt, stamp; // stamp: the tail of the file as we last saw it
+    int iterations;
+    public List<Entry> Entries { get; private set; }
+
+    Vault(string path) { this.path = path; Entries = new List<Entry>(); }
+
+    public static Vault Create(string path, string user, string password)
+    {
+        if (File.Exists(path) || File.Exists(path + ".bak")) throw new IOException("A vault already exists here.");
+        var v = new Vault(path);
+        v.SetKey(user, password);
+        v.Save(v.Entries);
+        return v;
+    }
+
+    /// Returns null when the username or password is wrong (or the file was altered).
+    public static Vault Open(string path, string user, string password)
+    {
+        byte[] f = File.ReadAllBytes(path);
+        if (f.Length < Head + 16 + MacLen || !f.Take(Magic.Length).SequenceEqual(Magic))
+            throw new InvalidDataException("The vault file is damaged.");
+        int iter = BitConverter.ToInt32(f, Magic.Length);
+        if (iter < 100000 || iter > 10000000) throw new InvalidDataException("The vault file is damaged.");
+
+        var v = new Vault(path) { iterations = iter, salt = f.Skip(Magic.Length + 4).Take(SaltLen).ToArray() };
+        v.key = Derive(user, password, v.salt, iter);
+        int macAt = f.Length - MacLen;
+        if (!Same(v.Mac(f, macAt), f.Skip(macAt).ToArray())) { v.Lock(); return null; }
+        v.stamp = Tail(f);
+
+        byte[] plain;
+        using (var aes = v.Cipher(f.Skip(Head - IvLen).Take(IvLen).ToArray()))
+        using (var d = aes.CreateDecryptor())
+            plain = d.TransformFinalBlock(f, Head, macAt - Head);
+        try { v.Entries = Json().Deserialize<List<Entry>>(Encoding.UTF8.GetString(plain)); }
+        finally { Array.Clear(plain, 0, plain.Length); }
+        return v;
+    }
+
+    /// Writes the list to disk first; memory only changes if that worked.
+    public void Save(List<Entry> entries)
+    {
+        // shortcut: check-then-replace leaves a tiny race, use a lock file if two copies ever need to write at once
+        if (File.Exists(path) && (stamp == null || !Same(stamp, Tail(File.ReadAllBytes(path)))))
+            throw new IOException("The vault was changed by another copy of GhostKey. Lock, unlock and try again.");
+
+        byte[] plain = Encoding.UTF8.GetBytes(Json().Serialize(entries)), iv = Random(IvLen), body;
+        using (var aes = Cipher(iv))
+        using (var e = aes.CreateEncryptor())
+            body = e.TransformFinalBlock(plain, 0, plain.Length);
+        Array.Clear(plain, 0, plain.Length);
+
+        byte[] f = Magic.Concat(BitConverter.GetBytes(iterations)).Concat(salt).Concat(iv).Concat(body).ToArray();
+        f = f.Concat(Mac(f, f.Length)).ToArray();
+
+        WriteSafe(path, f);
+        Entries = entries;
+        stamp = Tail(f);
+    }
+
+    /// Never leaves a half-written file: writes beside it, then swaps, keeping the previous version as .bak.
+    public static void WriteSafe(string path, byte[] f)
+    {
+        string tmp = path + ".tmp";
+        using (var s = new FileStream(tmp, FileMode.Create, FileAccess.Write)) { s.Write(f, 0, f.Length); s.Flush(true); }
+        if (File.Exists(path)) File.Replace(tmp, path, path + ".bak");
+        else File.Move(tmp, path);
+    }
+
+    static byte[] Tail(byte[] f) { return f.Skip(f.Length - MacLen).ToArray(); }
+
+    public bool Check(string user, string password)
+    {
+        byte[] k = Derive(user, password, salt, iterations);
+        bool ok = Same(k, key);
+        Array.Clear(k, 0, k.Length);
+        return ok;
+    }
+
+    /// Returns false when the login changed but the .bak copy still opens with the old one.
+    public bool ChangeMaster(string user, string password)
+    {
+        byte[] oldKey = key, oldSalt = salt; int oldIter = iterations;
+        try { SetKey(user, password); Save(Entries); }
+        catch { key = oldKey; salt = oldSalt; iterations = oldIter; throw; }
+        Array.Clear(oldKey, 0, oldKey.Length);
+        // Save again so the .bak copy no longer opens with the old password. Antivirus or a sync program may hold it briefly.
+        for (int i = 0; i < 5; i++)
+        {
+            try { Save(Entries); return true; }
+            catch (Exception) { System.Threading.Thread.Sleep(200); }
+        }
+        return false;
+    }
+
+    public void Lock()
+    {
+        if (key != null) Array.Clear(key, 0, key.Length);
+        Entries = new List<Entry>();
+    }
+
+    void SetKey(string user, string password)
+    {
+        iterations = Iterations;
+        salt = Random(SaltLen);
+        key = Derive(user, password, salt, iterations);
+    }
+
+    static JavaScriptSerializer Json() { return new JavaScriptSerializer { MaxJsonLength = int.MaxValue }; }
+
+    static byte[] Random(int n)
+    {
+        var b = new byte[n];
+        using (var r = RandomNumberGenerator.Create()) r.GetBytes(b);
+        return b;
+    }
+
+    Aes Cipher(byte[] iv)
+    {
+        var a = Aes.Create();
+        a.Mode = CipherMode.CBC; a.Padding = PaddingMode.PKCS7;
+        a.Key = key.Take(32).ToArray(); a.IV = iv;
+        return a;
+    }
+
+    byte[] Mac(byte[] data, int count)
+    {
+        using (var h = new HMACSHA256(key.Skip(32).ToArray())) return h.ComputeHash(data, 0, count);
+    }
+
+    static bool Same(byte[] a, byte[] b)
+    {
+        if (a.Length != b.Length) return false;
+        int d = 0;
+        for (int i = 0; i < a.Length; i++) d |= a[i] ^ b[i];
+        return d == 0;
+    }
+
+    static byte[] Derive(string user, string password, byte[] salt, int iterations)
+    {
+        byte[] pw = Encoding.UTF8.GetBytes(user.Trim().ToLowerInvariant().Normalize() + "\0" + password.Normalize());
+        var output = new byte[64];
+        IntPtr alg;
+        // Windows' own PBKDF2: many times faster than the .NET Framework one, so the iteration count can be high.
+        int rc = BCryptOpenAlgorithmProvider(out alg, "SHA512", null, 8 /* HMAC */);
+        if (rc != 0) throw new CryptographicException(rc);
+        try { rc = BCryptDeriveKeyPBKDF2(alg, pw, pw.Length, salt, salt.Length, (ulong)iterations, output, output.Length, 0); }
+        finally { BCryptCloseAlgorithmProvider(alg, 0); Array.Clear(pw, 0, pw.Length); }
+        if (rc != 0) throw new CryptographicException(rc);
+        return output;
+    }
+
+    [DllImport("bcrypt.dll", CharSet = CharSet.Unicode)] static extern int BCryptOpenAlgorithmProvider(out IntPtr alg, string id, string impl, uint flags);
+    [DllImport("bcrypt.dll")] static extern int BCryptDeriveKeyPBKDF2(IntPtr prf, byte[] pw, int pwLen, byte[] salt, int saltLen, ulong iterations, byte[] key, int keyLen, uint flags);
+    [DllImport("bcrypt.dll")] static extern int BCryptCloseAlgorithmProvider(IntPtr alg, uint flags);
+}
