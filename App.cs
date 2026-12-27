@@ -18,13 +18,15 @@ using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
 using System.Windows.Threading;
+using Path = System.IO.Path;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("GhostKey")]
 [assembly: AssemblyProduct("GhostKey")]
 [assembly: AssemblyDescription("Offline password manager")]
-[assembly: AssemblyVersion("2026.12.27.2")]
+[assembly: AssemblyVersion("2026.12.27.3")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 
 public class Settings
@@ -164,6 +166,7 @@ class App
     {
         win.PreviewMouseMove += (s, e) => lastUse = DateTime.UtcNow;
         win.PreviewKeyDown += OnKey;
+        win.IsVisibleChanged += (s, e) => Motion();
         win.Closing += (s, e) => { e.Cancel = true; Hide(); }; // Alt+F4 hides; Exit is in the tray menu
         // A half-typed entry or setting stays up while the user looks something up in another window.
         win.Deactivated += (s, e) =>
@@ -288,9 +291,9 @@ class App
         Get<Border>("Bar").Visibility = v == "List" ? Visibility.Collapsed : Visibility.Visible; // the list starts with the search line
         Text("Head").Text = v == "Settings" ? "Settings" : v == "Edit" ? "Add password" : v == "Setup" && open ? "Master login" : "GhostKey";
 
-        if (!set.Professional) // the landscape behind the header, larger when there is little else on the screen
+        if (!set.Professional)
         {
-            Get<Image>("Scene").SetResourceReference(Image.SourceProperty, v == "Unlock" ? "Gate" : v == "List" || v == "Setup" && !open ? "Valley" : "Ridge");
+            Paint();
             Get<StackPanel>("SetupView").Margin = new Thickness(28, open ? 60 : 112, 28, 44);
         }
 
@@ -637,11 +640,103 @@ class App
         glow.GradientStops.Add(new GradientStop(of("Lamp"), 0)); glow.GradientStops.Add(new GradientStop(thin(of("Lamp"), 150), 0.35)); glow.GradientStops.Add(new GradientStop(thin(of("Lamp"), 60), 1));
         glow.Freeze(); win.Resources["Glow"] = glow;
         var brass = new LinearGradientBrush((Color)ColorConverter.ConvertFromString("#F3CB78"), (Color)ColorConverter.ConvertFromString("#DDA244"), 90); brass.Freeze(); win.Resources["Brass"] = brass;
-        foreach (var n in new[] { "Valley", "Gate", "Ridge", "Wood" })
-            using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream((set.Dark ? "night-" : "dawn-") + n.ToLowerInvariant() + ".png"))
-            {
-                var i = new BitmapImage(); i.BeginInit(); i.CacheOption = BitmapCacheOption.OnLoad; i.StreamSource = s; i.EndInit(); i.Freeze();
-                win.Resources[n] = i;
-            }
+        win.Resources["Wood"] = Art("wood");
+        if (view != null) Paint();
     }
+
+    // ---- the Fantasy scene
+
+    readonly Dictionary<string, ImageSource> art = new Dictionary<string, ImageSource>();
+
+    /// A picture from art/ for the current light or dark theme; null when that theme has none (no stars at dawn).
+    ImageSource Art(string name)
+    {
+        name = (set.Dark ? "night-" : "dawn-") + name + ".png";
+        ImageSource known; if (art.TryGetValue(name, out known)) return known;
+        using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream(name))
+        {
+            if (s == null) return null;
+            var i = new BitmapImage(); i.BeginInit(); i.CacheOption = BitmapCacheOption.OnLoad; i.StreamSource = s; i.EndInit(); i.Freeze();
+            return art[name] = i;
+        }
+    }
+
+    void Paint()
+    {
+        string scene = view == "Unlock" ? "gate" : view == "List" || view == "Setup" && vault == null ? "valley" : "ridge"; // larger when there is little else on the screen
+        Get<Image>("Scene").Source = Art(scene);
+        foreach (var p in new[] { "Stars1=stars1", "Stars2=stars2", "Mist1=mist", "Mist2=mist", "LampGlow=glow", "Body=body", "Blink=blink", "LampKey=key" })
+        { var kv = p.Split('='); Get<Image>(kv[0]).Source = Art(scene + "-" + kv[1]); }
+        Get<Image>("Blink").Opacity = 0;
+        Motion();
+    }
+
+    /// Starts everything that moves while the pop-up is on screen, and stops all of it when it hides.
+    void Motion()
+    {
+        if (set.Professional || view == null) return;
+        bool on = win.IsVisible && SystemParameters.ClientAreaAnimation; // the Windows "Animation effects" setting
+        bool gate = view == "Unlock", ridge = !gate && view != "List" && !(view == "Setup" && vault == null);
+        // Where things are in each painting; the same numbers as in make_art.py: the ghost, its size, and the moon.
+        double gx = gate ? 128 : ridge ? 262 : 150, gy = gate ? 122 : ridge ? 58 : 92, gs = gate ? .86 : ridge ? .3 : .5, mx = gate ? 300 : ridge ? 352 : 322, my = gate ? 78 : ridge ? 40 : 62;
+        Action<IAnimatable, DependencyProperty, AnimationTimeline> run = (o, p, a) =>
+        {
+            if (on) Timeline.SetDesiredFrameRate(a, 30);
+            o.BeginAnimation(p, on ? a : null);
+        };
+        Func<double, double, double, double, AnimationTimeline> sway = (from, to, seconds, start) => new DoubleAnimation(from, to, TimeSpan.FromSeconds(seconds)) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever, EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut }, BeginTime = TimeSpan.FromSeconds(-start) };
+        Func<double, string, AnimationTimeline> frames = (seconds, points) => // "time:value time:value"
+        {
+            var a = new DoubleAnimationUsingKeyFrames { Duration = TimeSpan.FromSeconds(seconds), RepeatBehavior = RepeatBehavior.Forever };
+            foreach (var p in points.Split(' ')) { var kv = p.Split(':'); a.KeyFrames.Add(new LinearDoubleKeyFrame(Num(kv[1]), KeyTime.FromTimeSpan(TimeSpan.FromSeconds(Num(kv[0]))))); }
+            return a;
+        };
+
+        var drift = new TranslateTransform(); Get<Grid>("Keeper").RenderTransform = drift;
+        run(drift, TranslateTransform.YProperty, sway(1.5 * gs, -7 * gs, 2, 0)); run(drift, TranslateTransform.XProperty, sway(-3 * gs, 3 * gs, 4, 1));
+        var follow = new TranslateTransform(); Get<Image>("LampGlow").RenderTransform = follow;
+        run(follow, TranslateTransform.YProperty, sway(1.5 * gs, -7 * gs, 2, 0)); run(follow, TranslateTransform.XProperty, sway(-3 * gs, 3 * gs, 4, 1));
+        var swing = new RotateTransform(0, gx + 46 * gs, gy - 15 * gs); Get<Image>("LampKey").RenderTransform = swing;
+        run(swing, RotateTransform.AngleProperty, sway(-5, 5, 1.6, .4));
+        string flicker = "0:1 .3:.86 .5:.97 .9:.78 1.1:.94 1.6:1 2:.84 2.2:.96 2.9:.88 3.3:1 3.6:.74 3.8:.95 4:1";
+        run(Get<Image>("LampGlow"), UIElement.OpacityProperty, frames(4, flicker));
+        run(Get<Image>("Blink"), UIElement.OpacityProperty, frames(8, "0:0 2.9:0 2.95:1 3.07:1 3.12:0 6.4:0 6.45:1 6.55:1 6.6:0 6.75:0 6.8:1 6.9:1 6.95:0 8:0"));
+        run(Get<Image>("Stars1"), UIElement.OpacityProperty, sway(.25, 1, 1.3, 0)); run(Get<Image>("Stars2"), UIElement.OpacityProperty, sway(1, .3, 1.9, 0));
+        var wind = new TranslateTransform(); Get<Canvas>("Mist").RenderTransform = wind;
+        run(wind, TranslateTransform.XProperty, new DoubleAnimation(0, -460, TimeSpan.FromSeconds(48)) { RepeatBehavior = RepeatBehavior.Forever });
+
+        Canvas sparks = Get<Canvas>("Sparks"), bats = Get<Canvas>("Bats");
+        sparks.Children.Clear(); bats.Children.Clear();
+        if (!on) return;
+        var r = new Random();
+        for (int i = 0; i < 9; i++) // sparks from the lantern, rising and going out
+        {
+            double size = r.NextDouble() * 1.4 + 1.2, life = r.NextDouble() * 3 + 3.5, start = r.NextDouble() * life, x = gx + 46 * gs + (r.NextDouble() - .5) * 90 * gs, y = gy + (10 + r.NextDouble() * 40) * gs;
+            var e = new Ellipse { Width = size, Height = size, Fill = new SolidColorBrush(set.Dark ? Color.FromRgb(0xFF, 0xD0, 0x7A) : Color.FromRgb(0xD8, 0x8A, 0x1E)), Opacity = 0 };
+            Canvas.SetLeft(e, x); Canvas.SetTop(e, y); sparks.Children.Add(e);
+            var t = new TranslateTransform(); e.RenderTransform = t;
+            Func<double, double, AnimationTimeline> go = (a, b) => new DoubleAnimation(a, b, TimeSpan.FromSeconds(life)) { RepeatBehavior = RepeatBehavior.Forever, BeginTime = TimeSpan.FromSeconds(-start) };
+            run(t, TranslateTransform.YProperty, go(0, -(50 + r.NextDouble() * 50) * gs)); run(t, TranslateTransform.XProperty, go(0, (r.NextDouble() - .3) * 60 * gs));
+            var glint = frames(life, string.Format(System.Globalization.CultureInfo.InvariantCulture, "0:0 {0}:.95 {1}:.5 {2}:0", life * .25, life * .6, life)); glint.BeginTime = TimeSpan.FromSeconds(-start);
+            run(e, UIElement.OpacityProperty, glint);
+        }
+        for (int i = 0; i < 4; i++) // bats leaving the tower and crossing the moon, then a quiet spell
+        {
+            double k = (gate ? .8 : ridge ? .42 : .6) * (1 - i * .12);
+            var b = new System.Windows.Shapes.Path { Data = Geometry.Parse("M0,0 C2,-3 3,-2.4 3.4,-1.4 L4,-3 4.6,-1.4 5.4,-1.4 6,-3 6.6,-1.4 C7,-2.4 8,-3 10,0 C8.4,-.6 7.6,0 7,1.2 C6.2,.6 5.6,1 5,2.4 C4.4,1 3.8,.6 3,1.2 C2.4,0 1.6,-.6 0,0 Z"), Opacity = 0, RenderTransformOrigin = new Point(.5, .5) };
+            b.SetResourceReference(Shape.FillProperty, set.Dark ? "Panel" : "Edge");
+            var flap = new ScaleTransform(k * 1.3, k); var fly = new TranslateTransform(); var both = new TransformGroup(); both.Children.Add(flap); both.Children.Add(fly); b.RenderTransform = both;
+            Canvas.SetLeft(b, mx); Canvas.SetTop(b, my); bats.Children.Add(b);
+            run(flap, ScaleTransform.ScaleYProperty, new DoubleAnimation(k * 1.2, -k * .5, TimeSpan.FromSeconds(.13 + i * .015)) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever });
+            double w = 1.2 + i * .45, f = gate ? 1 : ridge ? .45 : .7;
+            Func<string, AnimationTimeline> path = p => frames(16, p);
+            Func<double, double, string> at = (t, v) => " " + (w + t).ToString(System.Globalization.CultureInfo.InvariantCulture) + ":" + (v * f).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            double wide = i * 7 - 10, high = (i % 2) * 9 - 5;
+            run(fly, TranslateTransform.XProperty, path("0:" + (60 * f).ToString(System.Globalization.CultureInfo.InvariantCulture) + at(0, 60) + at(1.2, 25 + wide) + at(2.6, -25 + wide) + at(4.4, -95 + wide) + at(5.6, -150 + wide)));
+            run(fly, TranslateTransform.YProperty, path("0:0" + at(0, 0) + at(1.2, -22 + high) + at(2.6, -8 + high) + at(4.4, -26 + high) + at(5.6, -18 + high)));
+            run(b, UIElement.OpacityProperty, path("0:0" + at(0, 0) + at(.4, .9 / f) + at(4.4, .9 / f) + at(5.6, 0)));
+        }
+    }
+
+    static double Num(string s) { return double.Parse(s, System.Globalization.CultureInfo.InvariantCulture); }
 }

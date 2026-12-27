@@ -79,12 +79,48 @@ static class Shots
         Check(r >= min, theme + " contrast " + a + " on " + b + " is " + r.ToString("0.00"));
     }
 
+    /// Records the moving Fantasy look, one PNG per frame, and prints how much of one processor core it uses.
+    static void Film(Vault vault, List<Entry> some)
+    {
+        win.ShowActivated = false; win.WindowStartupLocation = WindowStartupLocation.Manual; win.Left = win.Top = -20000;
+        vault.Save(some); ((Settings)typeof(App).GetField("set", All).GetValue(app)).Professional = true; Do("ChangeLook", false);
+        win.IsVisibleChanged += (s, e) => Do("Motion");
+        foreach (var n in new[] { "Search", "User", "Pw" }) El<Control>(n).Focusable = false; // never take the keyboard from whoever is using this PC
+        win.Show();
+        foreach (var v in new[] { "Unlock", "List" })
+        {
+            Put("vault", v == "List" ? vault : null); Do("Show", v); if (v == "List") El<ListBox>("List").SelectedIndex = 1;
+            Wait(300);
+            var me = System.Diagnostics.Process.GetCurrentProcess(); var cpu = me.TotalProcessorTime; var sw = System.Diagnostics.Stopwatch.StartNew(); Wait(4000); me.Refresh();
+            Console.WriteLine(v + " motion: " + ((me.TotalProcessorTime - cpu).TotalMilliseconds / sw.ElapsedMilliseconds * 100).ToString("0") + "% of one core");
+            Do("Motion"); sw.Restart();
+            var shots = new List<RenderTargetBitmap>();
+            for (int n = 0; n < 96; n++)
+            {
+                do Wait(5); while (sw.ElapsedMilliseconds < n * 83); // the clock behind the motion only runs while waiting
+                var b = new RenderTargetBitmap((int)win.Width, (int)win.Height, 96, 96, PixelFormats.Pbgra32);
+                var back = new DrawingVisual(); using (var d = back.RenderOpen()) d.DrawRectangle(win.Background, null, new Rect(0, 0, win.Width, win.Height));
+                b.Render(back); b.Render((Visual)win.Content); shots.Add(b);
+            }
+            Console.WriteLine(v + " filmed in " + sw.ElapsedMilliseconds + " ms");
+            for (int n = 0; n < shots.Count; n++)
+            {
+                var p = new PngBitmapEncoder(); p.Frames.Add(BitmapFrame.Create(shots[n])); using (var f = File.Create(Path.Combine(dir, "film-" + v + n.ToString("-000") + ".png"))) p.Save(f);
+            }
+        }
+        win.Hide(); Wait(200);
+        var idle = System.Diagnostics.Process.GetCurrentProcess(); var c0 = idle.TotalProcessorTime; Wait(3000); idle.Refresh();
+        Console.WriteLine("hidden: " + ((idle.TotalProcessorTime - c0).TotalMilliseconds / 30).ToString("0") + "% of one core");
+        Check(!El<Image>("Body").HasAnimatedProperties && El<Canvas>("Sparks").Children.Count == 0, "the motion goes on while hidden");
+    }
+
     [STAThread]
     static void Main(string[] args)
     {
+        bool film = args.Length > 1;
         dir = args.Length > 0 ? args[0] : Path.Combine(Path.GetTempPath(), "ghostkey-shots");
         Directory.CreateDirectory(dir);
-        string vaultFile = Path.Combine(dir, "sample.ghost"); File.Delete(vaultFile);
+        string vaultFile = Path.Combine(dir, "sample.ghost"); File.Delete(vaultFile); File.Delete(vaultFile + ".bak");
 
         Check(App.Strength("short1!") == 0 && App.Strength("aaaaaaaaaaaaaaaa") == 1 && App.Strength("1234567890") == 1, "weak passwords");
         Check(App.Strength("Tr4il-Mo0n&Copper!Lid") == 4 && App.Strength("مرحبا بالعالم") > 0, "strong and non-Latin passwords");
@@ -101,13 +137,13 @@ static class Shots
             new Entry { Title = "GitHub", User = "sample-dev", Password = "x" }, new Entry { Title = "Home router", User = "", Password = "x" },
             new Entry { Title = "Outlook", User = "sample@example.com", Password = "x" }, new Entry { Title = "البريد الإلكتروني", User = "المستخدم الرئيسي", Password = "x" } };
 
-        foreach (var pro in new[] { false, true }) foreach (var dark in new[] { false, true })
+        foreach (var pro in film ? new[] { false } : new[] { false, true }) foreach (var dark in film ? new[] { true } : new[] { false, true })
         {
             theme = (pro ? "professional-" : "fantasy-") + (dark ? "dark" : "light");
             app = (App)FormatterServices.GetUninitializedObject(typeof(App)); // skips the constructor: no hook, no tray icon
             win = new Window();
             var set = new Settings { Professional = pro, Dark = dark, User = "sample" };
-            Put("win", win); Put("set", set); Put("tray", new System.Windows.Forms.NotifyIcon());
+            Put("win", win); Put("set", set); Put("art", new Dictionary<string, ImageSource>()); Put("tray", new System.Windows.Forms.NotifyIcon());
             Put("keys", FormatterServices.GetUninitializedObject(typeof(KeyWatcher)));
             Do("Dress");
             foreach (var t in new[] { "Ink", "Muted", "Bad" }) { Contrast(t, "Page", 4.5); Contrast(t, "Panel", 4.5); }
@@ -141,6 +177,8 @@ static class Shots
             Do("CaptureKey"); Shot("settings-capture");
             Do("Show", "Setup"); Shot("change-master");
         }
+
+        if (film) { Film(vault, some); return; }
 
         // A real window: the opening motion ends by itself, the height fits, and arrow keys can scroll to a far row.
         win.ShowActivated = false; win.WindowStartupLocation = WindowStartupLocation.Manual; win.Left = win.Top = -20000;

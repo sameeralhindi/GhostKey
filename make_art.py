@@ -1,4 +1,5 @@
 # Paints the header scenes in art/: the same valley by moonlight (dark) and at dawn (light). Run: python make_art.py
+# Each scene is a still background plus see-through layers that App.cs moves: stars, mist, lantern glow, ghost, eyelids, key.
 # Everything is in window units; S pixels per unit while painting, saved at 2x.
 import os, math
 import numpy as np
@@ -20,7 +21,7 @@ def ramp(t, stops):
 class Paint:
     def __init__(p, H, seed):
         p.H = H; p.h, p.w = H * S, W * S; p.r = np.random.default_rng(seed)
-        y, x = np.mgrid[0:p.h, 0:p.w]; p.x, p.y = x / S, y / S; p.img = np.zeros((p.h, p.w, 3))
+        y, x = np.mgrid[0:p.h, 0:p.w]; p.x, p.y = x / S, y / S; p.img = np.zeros((p.h, p.w, 3)); p.sky = np.ones((p.h, p.w))  # sky: how much is still uncovered
     def fbm(p, cx, cy, octs=5):
         """Cloudy noise, 0 to 1; cx, cy = size of the biggest blobs in units."""
         out = 0; tot = 0
@@ -35,7 +36,7 @@ class Paint:
             g = p.r.random((1, int(W / size * 2 ** o) + 4)).astype(np.float32) - .5
             out += np.asarray(Image.fromarray(g).resize((p.w, 1), Image.BICUBIC))[0] * rough ** o
         return out
-    def over(p, c, m): p.img = p.img * (1 - m[..., None]) + c * m[..., None]
+    def over(p, c, m): p.sky = p.sky * (1 - m); p.img = p.img * (1 - m[..., None]) + c * m[..., None]
     def light(p, c, m): p.img = 1 - (1 - np.clip(p.img, 0, 1)) * (1 - np.clip(c * m[..., None], 0, 1))
     def mask(p, draw):
         """A mask drawn at 2x and shrunk, so edges are smooth."""
@@ -86,28 +87,33 @@ def castle(p, cx, base, s):
     lit = lambda d: d.polygon(q([(63.2, 58), (63.2, 64.5), (65.3, 68.4), (67.4, 64.5), (67.4, 58)]), fill=255)
     return p.wobble(p.mask(draw), .9 * s, 5 * s + 2), p.mask(lit), (cx + 13.3 * s, base - 63 * s)
 
-def ghost(p, gx, gy, s, T, ground):
+def ghost(p, gx, gy, s, T, ground, part):
     """The keeper, drifting right with a key whose bow is a lantern. Local units: about 100 high, centre 0,0."""
     q = lambda pts: [((gx + a * s) * 2 * S, (gy + b * s) * 2 * S) for a, b in pts]
     body = curve([(2, -50), (16, -45), (23, -31), (24, -17), (33, -14), (43, -17), (46, -11), (39, -5), (27, -1), (26, 14), (24, 28), (18, 39), (12, 34), (5, 45), (-3, 38), (-13, 50), (-20, 43), (-32, 53), (-46, 51), (-60, 57), (-49, 44), (-37, 34), (-27, 18), (-22, 0), (-20, -20), (-17, -37), (-9, -47)])
     m = p.wobble(p.mask(lambda d: d.polygon(q(body), fill=255)), 1.6 * s, 14 * s)
     lx, ly = gx + 46 * s, gy + 8 * s
     X, Y = (p.x - gx) / s, (p.y - gy) / s; dl = np.hypot(p.x - lx, p.y - ly) / s
-    # light the lantern throws into the air and on the ground
-    p.light(rgb(T["lamp"]), T["air"] * (np.exp(-(dl / 42) ** 1.1) * .75 + np.exp(-dl / 130) * .28))
-    p.light(rgb(T["lamp"]), T["air"] * .5 * ground * np.exp(-np.abs(p.x - lx) / (58 * s)) * step(-30, 45, Y))
-    p.over(rgb(T["pale"]), blur(m, 5 * s) * T["halo"])
-    shade = np.clip(.62 + (X + 4) / 90 - (Y + 6) / 260, 0, 1) - .16 * step(8, -22, X)
-    for a, b, bend, w, k in ((-12, 8, 20, 3.4, .20), (3, 6, 9, 3, .17), (14, 12, 3, 2.6, .13), (-20, 26, 24, 3, .16)):  # folds of the sheet
-        c = a - bend * step(b - 6, 60, Y) + 2 * np.sin(Y / 9 + a); shade = shade - k * np.exp(-((X - c) / w) ** 2) * step(b - 14, b + 14, Y)
-    shade = shade + .05 * (p.fbm(20 * s, 30 * s, 3) - .5)
-    col = ramp(shade, [(0, T["ghost"][0]), (.45, T["ghost"][1]), (.85, T["ghost"][2])])
-    warm = np.exp(-(dl / 34) ** 1.4) * T["warm"]; col = col * (1 - warm[..., None]) + rgb("#FFE2A6") * warm[..., None]
-    p.over(col, m * (.97 - .62 * step(12, 58, Y) * step(16, -50, X)))
-    # soft inner edge, so it reads as cloth rather than a cut-out
-    p.over(rgb(T["ghost"][0]), np.clip(m - blur(m, 2.2 * s), 0, 1) * m * .45 * step(14, -10, X))
+    if part == "glow":  # light the lantern throws into the air and on the ground, as see-through amount
+        air = T["air"] * (np.exp(-(dl / 42) ** 1.1) * .75 + np.exp(-dl / 130) * .28); low = T["air"] * .5 * ground * np.exp(-np.abs(p.x - lx) / (58 * s)) * step(-30, 45, Y)
+        return 1 - (1 - np.clip(air, 0, 1)) * (1 - np.clip(low, 0, 1))
     eye = lambda x, y, a, b: np.clip((1 - np.hypot((X - x) / a, (Y - y) / b)) * a * s * S * .5, 0, 1)
-    p.over(rgb(T["eye"]), eye(4.4, -28, 2.9, 4.6)); p.over(rgb(T["eye"]), eye(14.6, -28.5, 2.5, 4.4)); p.over(rgb(T["eye"]), eye(10, -19.4, 1.7, 2) * .85)
+    if part == "blink":
+        for x, y, a, b in ((4.4, -28, 4, 6), (14.6, -28.5, 3.6, 5.8)): p.over(rgb(T["ghost"][2]), eye(x, y, a, b)); p.over(rgb(T["eye"]), eye(x, y + 1.6, a * .8, 1.1) * .9)
+        return
+    if part == "body":
+        p.over(rgb(T["pale"]), blur(m, 5 * s) * T["halo"])
+        shade = np.clip(.62 + (X + 4) / 90 - (Y + 6) / 260, 0, 1) - .16 * step(8, -22, X)
+        for a, b, bend, w, k in ((-12, 8, 20, 3.4, .20), (3, 6, 9, 3, .17), (14, 12, 3, 2.6, .13), (-20, 26, 24, 3, .16)):  # folds of the sheet
+            c = a - bend * step(b - 6, 60, Y) + 2 * np.sin(Y / 9 + a); shade = shade - k * np.exp(-((X - c) / w) ** 2) * step(b - 14, b + 14, Y)
+        shade = shade + .05 * (p.fbm(20 * s, 30 * s, 3) - .5)
+        col = ramp(shade, [(0, T["ghost"][0]), (.45, T["ghost"][1]), (.85, T["ghost"][2])])
+        warm = np.exp(-(dl / 34) ** 1.4) * T["warm"]; col = col * (1 - warm[..., None]) + rgb("#FFE2A6") * warm[..., None]
+        p.over(col, m * (.97 - .62 * step(12, 58, Y) * step(16, -50, X)))
+        # soft inner edge, so it reads as cloth rather than a cut-out
+        p.over(rgb(T["ghost"][0]), np.clip(m - blur(m, 2.2 * s), 0, 1) * m * .45 * step(14, -10, X))
+        p.over(rgb(T["eye"]), eye(4.4, -28, 2.9, 4.6)); p.over(rgb(T["eye"]), eye(14.6, -28.5, 2.5, 4.4)); p.over(rgb(T["eye"]), eye(10, -19.4, 1.7, 2) * .85)
+        return
     # the lantern key: ring, cap, cage and flame, then shaft and teeth
     def key(d):
         w = lambda k: max(1, int(k * s * 2 * S)); L = lambda k, *pts: d.line(q(pts), fill=255, width=w(k), joint="curve")
@@ -137,7 +143,7 @@ def scene(name, T, H, seed, moon, keep, spook, horizon, fade, firs):
         for _ in range(int(H * .55)):
             x, y, b = p.r.uniform(4, W - 4), p.r.uniform(3, horizon * .62), p.r.random() ** 3
             if math.hypot(x - mx, y - my) > mr * 2 and not (x < 150 and y < 48): st[int(y * S), int(x * S)] = .25 + b
-        st = blur(st, .28) * 6; p.light(rgb("#DDE6D4"), np.clip(st, 0, .8))
+        st = np.clip(blur(st, .28) * 6, 0, .9)
     p.light(rgb(T["glow"]), T["mglow"] * (np.exp(-(d / (mr * 1.5)) ** 1.3) * .8 + np.exp(-d / (mr * 3.4)) * .42))
     sea = p.fbm(mr * .8, mr * .7, 4); disc = np.clip((mr - d) * S * .5, 0, 1)
     face = 1 - .2 * step(.45, .8, sea) - .1 * step(.55, 1, d / mr) - .05 * p.fbm(5, 5, 3)
@@ -187,9 +193,26 @@ def scene(name, T, H, seed, moon, keep, spook, horizon, fade, firs):
             x = p.r.uniform(-2, W + 2); y = y0[int(np.clip(x * S, 0, p.w - 1))] + p.r.uniform(-.5, 5); g = p.r.uniform(1.6, 5.2); b = p.r.normal(.6, 1)
             dr.line([(x * 8, (y + 1) * 8), ((x + b * .35) * 8, (y - g * .6) * 8), ((x + b * 1.3) * 8, (y - g) * 8)], fill=255, width=3 + int(p.r.random() * 4))
     gm = p.mask(grass); p.over(rgb(T["near"]) * 1.06, gm); ground = np.maximum(ground, gm)
-    if spook: ghost(p, *spook, T, ground)
     f0, f1 = fade; f = step(f0, f1, p.y + (p.fbm(110, 22, 5) - .5) * 22 * step(H, f1 - 4, p.y)); f = np.maximum(f, step(H - 16, H - 2, p.y))
     p.img = p.img * (1 - f[..., None]) + page * f[..., None]
+    def layer(suffix, rgb_, a):
+        out = np.dstack([np.clip(np.broadcast_to(rgb_, (p.h, p.w, 3)), 0, 1), np.clip(a * (1 - f), 0, 1)])
+        Image.fromarray((out * 255).round().astype(np.uint8), "RGBA").resize((W * 2, H * 2), Image.LANCZOS).save("art/" + name + "-" + suffix + ".png", optimize=True)
+    if T["stars"]:
+        half = blur((p.fbm(26, 26, 2) > .5).astype(float), 1)
+        layer("stars1", rgb("#E6EEDC"), st * p.sky * half); layer("stars2", rgb("#E6EEDC"), st * p.sky * (1 - half))
+    state = p.r.bit_generator.state
+    for part in ("body", "blink", "key"):  # painted on black and on white: the difference is the see-through amount
+        two = []
+        for v in (0., 1.):
+            p.r.bit_generator.state = state; q = Paint.__new__(Paint); q.__dict__.update(p.__dict__); q.img = np.full((p.h, p.w, 3), v); q.sky = np.ones((p.h, p.w))
+            ghost(q, *spook, T, ground, part); two.append(q.img)
+        a = 1 - (two[1] - two[0]).mean(-1); layer(part, two[0] / np.maximum(a, 1e-3)[..., None], a)
+    layer("glow", rgb(T["lamp"]), ghost(p, *spook, T, ground, "glow") * .8)
+    # mist that wraps round sideways, so it can drift for ever
+    n = p.r.normal(0, 1, (p.h, p.w)); ky_, kx_ = np.fft.fftfreq(p.h, 1 / S)[:, None], np.fft.fftfreq(p.w, 1 / S)[None]
+    n = sum(k * (lambda z: z / z.std())(np.fft.ifft2(np.fft.fft2(n) * np.exp(-((kx_ * a) ** 2 + (ky_ * b) ** 2) * 6)).real) for a, b, k in ((60, 9, .7), (24, 5, .4)))
+    layer("mist", rgb(T["mist"]), step(-.1, 1.9, n) * np.exp(-((p.y - horizon + 4) / (horizon * .17)) ** 2) * .6 * T["mistk"])
     small = np.asarray(Image.fromarray((np.clip(p.img, 0, 1) * 255).round().astype(np.uint8)).resize((W * 2, H * 2), Image.LANCZOS)).astype(float)
     fs = np.asarray(Image.fromarray((f * 255).astype(np.uint8)).resize((W * 2, H * 2), Image.BOX)) / 255.
     grain = p.r.normal(0, 1, small.shape[:2]); grain = soft(grain, .6) * 3.2
