@@ -26,7 +26,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("GhostKey")]
 [assembly: AssemblyProduct("GhostKey")]
 [assembly: AssemblyDescription("Offline password manager")]
-[assembly: AssemblyVersion("2026.12.27.4")]
+[assembly: AssemblyVersion("2026.12.27.5")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 
 public class Settings
@@ -362,7 +362,7 @@ class App
     {
         Control c = view == "Setup" ? (vault != null ? (Control)Pass("CurrentPw") : Box("NewUser"))
             : view == "Unlock" ? (Box("User").Text == "" ? (Control)Box("User") : Pass("Pw"))
-            : view == "List" ? Box("Search") : view == "Edit" ? Box("ETitle") : null;
+            : view == "List" ? Box("Search") : view != "Edit" ? null : editing == null && kind == "" ? (Control)(Box("EPwShown").IsVisible ? Box("EPwShown") : (Control)Pass("EPw")) : Box("ETitle"); // a new login needs only its password
         if (c != null) win.Dispatcher.BeginInvoke(new Action(() => c.Focus()), DispatcherPriority.Input);
     }
 
@@ -641,6 +641,7 @@ class App
         loading = false;
         Get<Border>("KindRow").Visibility = editing == null ? Visibility.Visible : Visibility.Collapsed;
         SetKind(KindOf(e));
+        if (win.IsVisible) FocusFirst(); // Show() ran before the kind was known
         deleteArmed = false;
         Get<Button>("DelBtn").Content = "Delete";
         Get<Button>("DelBtn").Visibility = editing == null ? Visibility.Collapsed : Visibility.Visible;
@@ -656,8 +657,8 @@ class App
         Action<string, bool> show = (n, on) => ((UIElement)win.FindName(n)).Visibility = on ? Visibility.Visible : Visibility.Collapsed;
         show("UserRow", k == "" || k == "Card"); show("SecretRow", k != "Note"); show("MakeRow", k == "" || k == "Wifi"); show("CardRow", k == "Card"); show("NoteRow", k == "Note");
         Action<string, Control, string> name = (label, box, t) => { Text(label).Text = t; System.Windows.Automation.AutomationProperties.SetName(box, t); };
-        name("CTitle", Box("ETitle"), new[] { "Site or app", "Label", "Network name", "Title" }[i]);
-        name("CUser", Box("EUser"), k == "Card" ? "Name on card" : "Username or email");
+        name("CTitle", Box("ETitle"), new[] { "Site or app", "Label", "Network name", "Title" }[i] + ", optional");
+        name("CUser", Box("EUser"), (k == "Card" ? "Name on card" : "Username or email") + ", optional");
         name("CPw", Pass("EPw"), k == "Card" ? "Card number" : "Password");
         System.Windows.Automation.AutomationProperties.SetName(Box("EPwShown"), Text("CPw").Text + ", shown");
         Reveal(Box("EPwShown").Visibility == Visibility.Visible); // names the eye button for this kind
@@ -698,7 +699,13 @@ class App
         if (kind == "Note") e.Note = Box("ENote").Text; else e.Password = Secret("EPw");
         if (kind == "" || kind == "Card") e.User = Box("EUser").Text.Trim();
         if (kind == "Card") { e.Password = e.Password.Trim(); e.Expiry = Box("EExpiry").Text.Trim(); e.Code = Secret("ECode").Trim(); }
-        if (e.Title == "" || string.IsNullOrEmpty(e.Password + e.Note)) { Text("EditErr").Text = e.Title == "" ? "Give it a name." : kind == "Note" ? "Write the note." : kind == "Card" ? "Enter the card number." : "Enter the password."; return; }
+        if (string.IsNullOrEmpty(e.Password + e.Note)) { Text("EditErr").Text = kind == "Note" ? "Write the note." : kind == "Card" ? "Enter the card number." : "Enter the password."; return; }
+        if (e.Title == "") // "Password 1", or the next free number
+        {
+            string word = kind == "" ? "Password" : kind == "Wifi" ? "Wi-Fi" : kind;
+            int n = 1; while (vault.Entries.Any(x => x != editing && (word + " " + n).Equals(x.Title, StringComparison.CurrentCultureIgnoreCase))) n++;
+            e.Title = word + " " + n;
+        }
         e.Folder = vault.Entries.Where(x => x != editing).Select(x => x.Folder).FirstOrDefault(f => e.Folder.Equals(f, StringComparison.CurrentCultureIgnoreCase)) ?? e.Folder; // "work" goes into "Work"
         Store(vault.Entries.Where(x => x != editing).Concat(new[] { e }).ToList());
     }

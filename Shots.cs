@@ -183,6 +183,14 @@ static class Shots
             Do("DeleteEntry"); Do("Reveal", true); El<TextBlock>("EditErr").Text = "Not saved. Windows won't let GhostKey write to its folder. Move GhostKey to a folder you own, such as Documents."; Shot("edit-error");
             Do("Edit", new object[] { null }); El<TextBox>("ETitle").Text = "Cloud storage"; El<TextBox>("EUser").Text = "sample@example.com"; Do("Generate"); El<TextBox>("EPwShown").Text = "sq7Rk=Vt9fW2_bXe4mHz"; Shot("edit-new");
             Do("Edit", new object[] { null }); Do("SetKind", "Card"); Shot("edit-new-card");
+            vault.Save(some); foreach (var word in new[] { "Password 1", "Password 2" })
+            {
+                Do("Edit", new object[] { null }); Do("SaveEntry"); Check(El<TextBlock>("EditErr").Text == "Enter the password.", "an empty entry was saved");
+                El<PasswordBox>("EPw").Password = "only this"; Do("SaveEntry");
+                var e = vault.Entries.Last(); Check(e.Title == word && e.Password == "only this" && e.User == "", "saving only a password gave " + e.Title);
+            }
+            Do("Edit", vault.Entries.Last()); Do("SaveEntry"); Check(vault.Entries.Last().Title == "Password 2" && vault.Entries.Count == some.Count + 2, "saving it again renamed or doubled it");
+            Shot("list-unnamed");
             Do("Edit", some[5]); Check(El<PasswordBox>("ECode").Password == "123", "the card code did not load"); Shot("edit-card");
             Do("Reveal", true); Check(El<TextBox>("ECodeShown").Text == "123" && El<TextBox>("EPwShown").Text.StartsWith("4111"), "showing a card"); Shot("edit-card-shown");
             Do("Edit", some[6]); Shot("edit-wifi"); Do("Edit", some[7]); Shot("edit-note");

@@ -49,7 +49,7 @@
 
 1. Put `GhostKey.exe` in the folder where it will stay, such as `Documents\GhostKey`. Your encrypted vault is saved next to it.
 2. Open it and create your master login. **It cannot be recovered if you forget it.**
-3. Add a password. Then click any password box, press Left Ctrl twice, and click the password you want.
+3. Add a password. Only the password itself is needed; the name and username are optional. Then click any password box, press Left Ctrl twice, and click the password you want.
 
 Windows may warn you the first time, because the app is not signed with a paid certificate. Choose **More info**, then **Run anyway**, or build it yourself.
 
