@@ -23,6 +23,8 @@
 - **Or fill the whole login.** One click can type the username, Tab and the password, and press Enter if you like. Choose it in Settings, or use the right-click menu any time.
 - **Password generator.** 12 to 32 characters, with or without symbols.
 - **More than passwords.** Keep cards, Wi-Fi passwords and notes too, sort them into folders, and pin favorites to the top.
+- **Import.** Bring in your passwords from Chrome, Edge, Firefox or another password manager.
+- **Your size, your place.** Drag any edge to resize it, drag the top or bottom to move it, and make it see-through. GhostKey remembers all three.
 - **Automatic backups.** Pick a folder, such as one in your cloud drive. GhostKey keeps an encrypted copy for each of the last 10 days you changed something.
 - **Small and quick.** A pop-up, not a full window. Start typing to search, then press Enter.
 - **Two looks.** *Fantasy*, a moving painting with a lantern-lit ghost, or *Professional*, plain and quiet. Each comes in light and dark, and you can switch at any time in Settings.
@@ -53,6 +55,18 @@
 
 Windows may warn you the first time, because the app is not signed with a paid certificate. Choose **More info**, then **Run anyway**, or build it yourself.
 
+**Import your passwords**
+
+1. Export them as a CSV file:
+   - **Google / Chrome:** open `chrome://password-manager/settings` and choose *Download file* next to *Export passwords*.
+   - **Edge:** open `edge://wallet/passwords`, then the menu, then *Export passwords*.
+   - **Firefox:** open `about:logins`, then the menu, then *Export passwords*.
+   - **Bitwarden, 1Password, LastPass, KeePass and others:** export as CSV.
+2. In GhostKey, open Settings, then *Import passwords*, and choose the file.
+3. That file shows every password to anyone who opens it. GhostKey offers to delete it when it is done.
+
+GhostKey does not read passwords straight out of your browser. Browsers lock them against other programs, and only malware goes around that.
+
 **Back up** by choosing a folder under Backups in Settings, or copy `vault.ghost` somewhere safe yourself.
 
 **Restore a backup:** exit GhostKey from the tray, move the old `vault.ghost` aside, copy the backup next to `GhostKey.exe` and rename it to `vault.ghost`. It opens with the master login you had on that day.
@@ -70,6 +84,7 @@ Windows may warn you the first time, because the app is not signed with a paid c
 - Windows blocks typing into programs that run as administrator, unless GhostKey runs as administrator too.
 - Full login works where the username and password are on one page. On sites that ask for them one at a time, right-click and type each on its own.
 - The Fn key on most laptops never reaches Windows, so it cannot be the hotkey.
+- To undo your size, position and opacity, right-click the ghost in the tray and choose *Reset size, position and opacity*.
 - The motion stops when the pop-up is hidden, and stays off if *Animation effects* is off in Windows settings.
 
 ## Build it

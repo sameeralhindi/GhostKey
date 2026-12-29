@@ -19,6 +19,10 @@ static class Shots
     const BindingFlags All = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
     static App app; static Window win; static string dir, theme;
 
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool GetLayeredWindowAttributes(IntPtr h, out uint key, out byte alpha, out uint how);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+
     static void Put(string f, object v) { typeof(App).GetField(f, All).SetValue(app, v); }
     static void Do(string m, params object[] a) { typeof(App).GetMethod(m, All).Invoke(app, a); }
     static T El<T>(string n) { return (T)win.FindName(n); }
@@ -49,13 +53,15 @@ static class Shots
         Dispatcher.PushFrame(f);
     }
 
+    static double Most() { var w = Win.Work(IntPtr.Zero); return (w.B - w.T) / VisualTreeHelper.GetDpi(win).DpiScaleX; }
+
     static void Shot(string name)
     {
         Layout();
         foreach (var n in new[] { "SetupView", "UnlockView", "EditView", "SettingsView" })
         {
             var v = El<FrameworkElement>(n);
-            if (v.Visibility == Visibility.Visible) Check(v.DesiredSize.Height <= win.Height - 44 + 0.5, name + " is cut off");
+            var s = (ScrollViewer)v; if (v.Visibility == Visibility.Visible && !name.StartsWith("small")) Check(s.ScrollableHeight < 1 || win.Height >= Most() - 1, name + " needs scrolling by " + s.ScrollableHeight);
         }
         var b = new RenderTargetBitmap((int)win.Width * 2, (int)win.Height * 2, 192, 192, PixelFormats.Pbgra32);
         var back = new DrawingVisual();
@@ -200,22 +206,41 @@ static class Shots
             Menu("menu-filter", m => Do("FilterMenu", m)); Menu("menu-login", m => Do("RowMenu", m, some[3])); Menu("menu-card", m => Do("RowMenu", m, some[5])); Menu("menu-note", m => Do("RowMenu", m, some[7]));
             vault.Save(many);
             Do("Show", "Settings"); Shot("settings");
-            Check(win.Height <= 672, theme + " settings are " + win.Height + " high, too tall for a 1080p laptop at 150%");
             set.BackupFolder = @"G:\My Drive\GhostKey backups"; Do("BackedUp", set.BackupFolder, null); Do("BackedUp", set.BackupFolder, "The folder isn't there."); Shot("settings-backup"); Menu("menu-backup", m => Do("BackupMenu", m)); set.BackupFolder = null;
             set.Key = new Hotkey { Vk = 0xAB, Mods = 15, Presses = 1 }; Do("Show", "Settings"); Shot("settings-combo");
             set.Key = new Hotkey { Vk = 0x47, Scan = 0x22, Presses = 1 }; Do("Show", "Settings"); Shot("settings-warning");
             Do("CaptureKey"); Shot("settings-capture");
             Do("Show", "Setup"); Shot("change-master");
+
+            // Importing, and a login that came with a note keeps it when saved.
+            string csv = Path.Combine(dir, "import" + only + ".csv"); File.WriteAllText(csv, "name,url,username,password,note\nImported site,https://site.example/,sam,pw one,PIN 0000\nNo password,https://b.example/,sam,,\n");
+            vault.Save(some); Do("Show", "Settings"); Do("Import", csv); Shot("settings-imported");
+            var got = vault.Entries.Last(); Check(vault.Entries.Count == some.Count + 1 && got.Password == "pw one", "import"); Check(El<TextBlock>("ImportNote").Text == "Imported 1. Left out because they have no password: 1.", El<TextBlock>("ImportNote").Text);
+            Do("Import", csv); Check(vault.Entries.Count == some.Count + 1, "importing twice doubled an entry");
+            File.WriteAllText(csv, "not an export"); Do("Import", csv); Check(vault.Entries.Count == some.Count + 1 && El<TextBlock>("ImportNote").Text.StartsWith("Nothing was imported"), "a wrong file"); File.Delete(csv);
+            Do("Edit", got); Shot("edit-imported"); Do("SaveEntry"); Check(vault.Entries.Last().Note == got.Note && got.Note.Contains("PIN 0000"), "saving a login lost its note");
+
+            // Sizes the user might drag it to.
+            foreach (var size in new[] { "small=330x300", "wide=900x700", "tall=460x900" })
+            {
+                var p = size.Split('=', 'x'); set.Width = double.Parse(p[1]); set.Height = double.Parse(p[2]);
+                foreach (var v in new[] { "List", "Settings" }) { Do("Show", v); if (v == "List") El<ListBox>("List").SelectedIndex = 1; Layout(); if (p[0] != "tall") Do("Repaint"); Shot((p[0] == "small" ? "small" : p[0] == "wide" ? "small-not" : "small-tall") + "-" + v); Check(win.Width == set.Width, "the window ignores the user's width"); }
+                Check(Row(0) != null, "no rows in a " + size + " window");
+            }
+            set.Width = set.Height = 0; vault.Save(many); Do("Show", "List"); Check(win.Width == (pro ? 440 : 460), "back to its own size");
         }
 
         if (film) { Film(vault, some); return; }
 
         // A real window: the opening motion ends by itself, the height fits, and arrow keys can scroll to a far row.
         win.ShowActivated = false; win.WindowStartupLocation = WindowStartupLocation.Manual; win.Left = win.Top = -20000;
+        var hwnd = new System.Windows.Interop.WindowInteropHelper(win).EnsureHandle(); Put("hwnd", hwnd);
+        Do("Edges"); bool sizing = false;
+        System.Windows.Interop.HwndSource.FromHwnd(hwnd).AddHook((IntPtr h, int m, IntPtr w, IntPtr l, ref bool d) => { if (m == 0x231) sizing = true; return IntPtr.Zero; });
         Do("Rise"); win.Show(); Wait(400);
         var setup = El<FrameworkElement>("SetupView");
         Check(El<Grid>("Views").Opacity == 1 && ((TranslateTransform)El<Grid>("Views").RenderTransform).Y == 0, "the opening motion did not finish");
-        Check(Math.Abs(win.ActualHeight - 44 - setup.DesiredSize.Height) < 1.5, "the window height does not fit its content");
+        Check(((ScrollViewer)setup).ScrollableHeight < 1, "the window height does not fit its content");
         Do("Show", "List"); Wait(100); El<ListBox>("List").ScrollIntoView(many[150]); Wait(100);
         Check(Row(150) != null, "scrolling to a far row");
         Row(150).RaiseEvent(new System.Windows.Input.KeyboardFocusChangedEventArgs(System.Windows.Input.Keyboard.PrimaryDevice, 0, null, Row(150)) { RoutedEvent = System.Windows.Input.Keyboard.GotKeyboardFocusEvent });
@@ -226,7 +251,7 @@ static class Shots
             Do("Show", "Settings"); Do("ChangeLook", pro); Wait(100);
             Check((win.FindName("Scene") == null) == pro && win.IsVisible && El<FrameworkElement>("SettingsView").Visibility == Visibility.Visible, "the look did not change");
             Check(((RadioButton)El<StackPanel>("Look").Children[pro ? 1 : 0]).IsChecked == true, "the look setting shows the wrong choice");
-            Check(win.ActualWidth == (pro ? 440 : 460) && Math.Abs(win.ActualHeight - 44 - El<FrameworkElement>("SettingsView").DesiredSize.Height) < 1.5, "the window does not fit the new look");
+            Check(win.ActualWidth == (pro ? 440 : 460) && (El<ScrollViewer>("SettingsView").ScrollableHeight < 1 || win.ActualHeight >= Most() - 1), "the window does not fit the new look");
             El<Button>("BackBtn").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent)); Wait(100);
             Check(El<ListBox>("List").Items.Count == many.Count, "the list is empty after changing the look");
         }
@@ -234,6 +259,26 @@ static class Shots
         El<TextBox>("Search").BeginChange(); El<TextBox>("EPwShown").BeginChange(); Do("Hide"); El<TextBox>("EPwShown").EndChange(); El<TextBox>("Search").EndChange();
         Do("Show", "Edit"); El<TextBox>("EPwShown").Text = "secret"; El<TextBox>("ENote").Text = "secret"; Do("Show", "List"); Wait(200);
         foreach (var n in new[] { "EPwShown", "ENote" }) { El<TextBox>(n).Undo(); Check(El<TextBox>(n).Text == "", "undo brings back " + n); }
+        // Opacity stays on although WPF removes it from ordinary windows, and full opacity makes it an ordinary window again.
+        var conf = (Settings)typeof(App).GetField("set", All).GetValue(app); byte alpha; uint key, how;
+        conf.Opacity = 60; Win.Fade(hwnd, 60); win.Topmost = false; win.Topmost = true;
+        Check(GetLayeredWindowAttributes(hwnd, out key, out alpha, out how) && alpha == 153, "the window is not see-through");
+        conf.Opacity = 100; Win.Fade(hwnd, 100); Check(!GetLayeredWindowAttributes(hwnd, out key, out alpha, out how), "full opacity is still see-through");
+        // Edges, and the smallest size.
+        var at = Win.Rect(hwnd); int mid = (at.T + at.B) / 2;
+        Func<int, int, int> hit = (x, y) => (int)SendMessage(hwnd, 0x84, IntPtr.Zero, (IntPtr)((y & 0xFFFF) << 16 | x & 0xFFFF));
+        Check(hit(at.L + 1, mid) == 10 && hit(at.R - 2, mid) == 11 && hit(at.R - 2, at.B - 2) == 17 && hit(at.L + 60, mid) == 1, "the edges cannot be dragged");
+        PostMessage(hwnd, 0xA1, (IntPtr)17, (IntPtr)((at.B - 2 & 0xFFFF) << 16 | at.R - 2 & 0xFFFF)); PostMessage(hwnd, 0x1F, IntPtr.Zero, IntPtr.Zero); Wait(300); // a mouse press on the corner, and an immediate cancel
+        Check(sizing, "Windows ignores a drag on the edge"); Check(!(bool)typeof(App).GetField("moving", All).GetValue(app), "a cancelled drag never ends");
+        Check(win.ActualHeight == ((FrameworkElement)win.Content).ActualHeight * (double)typeof(App).GetField("zoom", All).GetValue(app), "the sizable style draws a border");
+        SendMessage(hwnd, 0x231, IntPtr.Zero, IntPtr.Zero);
+        var mem = System.Runtime.InteropServices.Marshal.AllocHGlobal(16); System.Runtime.InteropServices.Marshal.StructureToPtr(new Win.RECT { L = at.L, T = at.T, R = at.L + 10, B = at.T + 10 }, mem, false);
+        SendMessage(hwnd, 0x214, (IntPtr)8, mem); var least = (Win.RECT)System.Runtime.InteropServices.Marshal.PtrToStructure(mem, typeof(Win.RECT));
+        Check(least.L == at.L && least.T == at.T && least.R - least.L >= 300 && least.B - least.T >= 220, "it can be made too small to use");
+        System.Runtime.InteropServices.Marshal.StructureToPtr(new Win.RECT { L = at.L, T = at.T, R = at.L + 9000, B = at.T + 100 }, mem, false);
+        SendMessage(hwnd, 0x214, (IntPtr)2, mem); least = (Win.RECT)System.Runtime.InteropServices.Marshal.PtrToStructure(mem, typeof(Win.RECT)); var room = Win.Work(hwnd);
+        Check(least.B - least.T <= room.B - room.T + 1, "pulling it wide pushes the bottom off the screen");
+        Put("moving", false);
         win.Hide(); Check(!win.IsVisible, "hiding");
         File.Delete(vaultFile); File.Delete(vaultFile + ".bak");
         Console.WriteLine("Saved to " + dir);

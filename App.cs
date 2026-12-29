@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -26,7 +27,9 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("GhostKey")]
 [assembly: AssemblyProduct("GhostKey")]
 [assembly: AssemblyDescription("Offline password manager")]
-[assembly: AssemblyVersion("2026.12.27.5")]
+[assembly: AssemblyCompany("Wahaj x Sameer")] // the publisher in Task Manager
+[assembly: AssemblyCopyright("Copyright 2026 Wahaj x Sameer")]
+[assembly: AssemblyVersion("2026.12.29.1")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 
 public class Settings
@@ -40,7 +43,12 @@ public class Settings
     public int MakeLength { get; set; }
     public bool MakeSymbols { get; set; }
     public string BackupFolder { get; set; }  // null: off
-    public Settings() { Key = new Hotkey { Vk = 0xA2, Scan = 0x1D, Presses = 2 }; LockMinutes = 15; MakeLength = 20; MakeSymbols = true; }
+    public int Opacity { get; set; }          // percent
+    public double Width { get; set; }         // the size the user dragged it to; 0: as tall as what is in it
+    public double Height { get; set; }
+    public int? Left { get; set; }            // where the user dragged it to, in screen pixels; null: near the top of the screen in use
+    public int? Top { get; set; }
+    public Settings() { Opacity = 100; Key = new Hotkey { Vk = 0xA2, Scan = 0x1D, Presses = 2 }; LockMinutes = 15; MakeLength = 20; MakeSymbols = true; }
 
     public static Settings Load(string path)
     {
@@ -50,6 +58,8 @@ public class Settings
             if (s != null && s.Key != null && s.Key.Vk > 0 && s.Key.Vk < 256 && s.Key.Presses >= 1 && s.Key.Presses <= 3 && s.LockMinutes >= 0)
             {
                 if (!new[] { 12, 16, 20, 32 }.Contains(s.MakeLength)) s.MakeLength = 20;
+                s.Opacity = Math.Max(30, Math.Min(100, s.Opacity)); // never too faint to find
+                if (!(s.Width >= 200 && s.Width <= 10000 && s.Height >= 100 && s.Height <= 10000)) s.Width = s.Height = 0;
                 return s;
             }
         }
@@ -81,6 +91,9 @@ class App
     ContextMenu menu;   // the last one opened by a button
     Task backing;       // the running backup, if any
     bool busy, loading, deleteArmed, lockPending;
+    bool moving, sized;       // while the user drags the window, and whether an edge was dragged
+    Win.RECT before;          // where it was when the drag began
+    double natural, zoom;     // the width the look was drawn for, and how much larger or smaller it is shown
     DateTime lastUse = DateTime.UtcNow;
 
     T Get<T>(string name) where T : class { return (T)win.FindName(name); }
@@ -125,6 +138,7 @@ class App
         hwnd = new WindowInteropHelper(win).EnsureHandle();
         int round = 2; Win.DwmSetWindowAttribute(hwnd, 33, ref round, 4); // Windows 11 rounded corners and shadow
 
+        Edges();
         WireWindow();
         keys = new KeyWatcher(set.Key, front => win.Dispatcher.BeginInvoke(new Action(() => Open(front))));
 
@@ -134,6 +148,7 @@ class App
         tray.MouseClick += (s, e) => { if (e.Button == System.Windows.Forms.MouseButtons.Left) Open(IntPtr.Zero); };
         tray.ContextMenuStrip.Items.Add("Open GhostKey", null, (s, e) => Open(IntPtr.Zero));
         tray.ContextMenuStrip.Items.Add("Lock now", null, (s, e) => Lock());
+        tray.ContextMenuStrip.Items.Add("Reset size, position and opacity", null, (s, e) => ResetFrame());
         tray.ContextMenuStrip.Items.Add("Exit", null, (s, e) => { if (busy) return; Lock(); Application.Current.Shutdown(); });
         KeyChanged();
 
@@ -155,12 +170,15 @@ class App
         var content = look.Content; look.Content = null;
         win.Content = null;
         win.Resources = look.Resources;
-        foreach (var p in new[] { FrameworkElement.WidthProperty, Control.FontFamilyProperty, Control.FontSizeProperty, FrameworkElement.UseLayoutRoundingProperty, TextOptions.TextFormattingModeProperty,
+        foreach (var p in new[] { Control.FontFamilyProperty, Control.FontSizeProperty, FrameworkElement.UseLayoutRoundingProperty, TextOptions.TextFormattingModeProperty,
             Window.TitleProperty, Window.WindowStyleProperty, Window.ResizeModeProperty, Window.ShowInTaskbarProperty, Window.TopmostProperty })
             if (!Equals(win.GetValue(p), look.GetValue(p))) win.SetValue(p, look.GetValue(p));
         win.SetResourceReference(Control.BackgroundProperty, "Page"); win.SetResourceReference(Control.ForegroundProperty, "Ink");
         NameScope.SetNameScope(win, NameScope.GetNameScope(look));
         win.Content = content;
+        natural = look.Width;
+        win.Width = set.Width > 0 ? set.Width : natural;
+        Zoom();
         look.Close();
         Theme();
         Wire();
@@ -182,29 +200,31 @@ class App
         win.PreviewMouseMove += (s, e) => lastUse = DateTime.UtcNow;
         win.PreviewKeyDown += OnKey;
         win.IsVisibleChanged += (s, e) => Motion();
-        win.DpiChanged += (s, e) => win.Dispatcher.BeginInvoke(new Action(() => { if (set.Professional || view == null) return; art.Clear(); win.Resources["Wood"] = Art("wood"); Paint(); })); // moved to a sharper or coarser screen
+        win.DpiChanged += (s, e) => win.Dispatcher.BeginInvoke(new Action(Repaint)); // moved to a sharper or coarser screen
+        win.SizeChanged += (s, e) => Zoom();
+        // Any spot that is not a control moves the window. Controls handle the click themselves, so it never gets here.
+        win.MouseLeftButtonDown += (s, e) => { if (e.ButtonState == MouseButtonState.Pressed) win.DragMove(); };
         win.Closing += (s, e) => { e.Cancel = true; Hide(); }; // Alt+F4 hides; Exit is in the tray menu
         // A half-typed entry or setting stays up while the user looks something up in another window.
         win.Deactivated += (s, e) =>
         {
             if (view == "Settings") KeyChanged(); // stop waiting for a hotkey: the next key belongs to another program
-            if (!busy && (view == "List" || view == "Unlock")) Hide();
+            win.Dispatcher.BeginInvoke(new Action(() => { if (!busy) Settle(); })); // a moment later: while the pop-up opens, Windows can pass the focus back and forth
         };
     }
 
     void Wire()
     {
-        Click("CloseBtn", Hide); Click("HideBtn", Hide); Click("LockBtn", Lock); Click("BackBtn", Back);
+        Click("CloseBtn", Hide); if (win.FindName("HideBtn") != null) Click("HideBtn", Hide); Click("LockBtn", Lock); Click("BackBtn", Back);
         Click("AddBtn", () => Edit(null)); Click("EmptyAdd", () => Edit(null)); Click("SettingsBtn", () => Show("Settings"));
         Click("SetupBtn", Setup); Click("UnlockBtn", Unlock); Click("SaveBtn", SaveEntry); Click("DelBtn", DeleteEntry);
         Click("Eye", () => Reveal(Box("EPwShown").Visibility != Visibility.Visible));
-        Click("MakeBtn", Generate); Click("ShowBtn", PickFilter); Click("FolderPick", PickFolder); Click("BackupBtn", PickBackup);
+        Click("MakeBtn", Generate); Click("ShowBtn", PickFilter); Click("FolderPick", PickFolder); Click("BackupBtn", PickBackup); Click("ImportBtn", ChooseImport);
         Click("MasterBtn", () => Show("Setup"));
         Click("FolderBtn", () => Process.Start("explorer.exe", "/select,\"" + VaultPath + "\""));
         Click("KeyBtn", CaptureKey);
 
-        foreach (var n in new[] { "Sky", "Bar", "Foot" }) if (win.FindName(n) != null) Get<Border>(n).MouseLeftButtonDown += (s, e) => { if (e.ButtonState == MouseButtonState.Pressed) win.DragMove(); };
-        foreach (var n in new[] { "SetupErr", "UnlockErr", "EditErr", "KeyNote", "BackupNote" }) Text(n).SizeChanged += (s, e) => Fit(); // a message that wraps makes room for itself
+        foreach (var n in new[] { "SetupErr", "UnlockErr", "EditErr", "KeyNote", "BackupNote", "ImportNote" }) Text(n).SizeChanged += (s, e) => Fit(); // a message that wraps makes room for itself
         Pass("NewPw").PasswordChanged += (s, e) => Meter();
         var search = Box("Search");
         search.TextChanged += (s, e) => { Text("SearchHint").Visibility = search.Text == "" ? Visibility.Visible : Visibility.Collapsed; Fill(); };
@@ -226,6 +246,15 @@ class App
         foreach (RadioButton r in Get<StackPanel>("Lengths").Children) { var b = r; b.Checked += (s, e) => { if (loading) return; set.MakeLength = int.Parse((string)b.Tag); SaveSettings(); Regenerate(); }; }
         var symbols = Get<CheckBox>("Symbols"); symbols.Click += (s, e) => { set.MakeSymbols = symbols.IsChecked == true; SaveSettings(); Regenerate(); };
         var dark = Get<CheckBox>("Dark"); dark.Click += (s, e) => { set.Dark = dark.IsChecked == true; Theme(); SaveSettings(); };
+        var fade = Get<Slider>("Fade");
+        fade.ValueChanged += (s, e) =>
+        {
+            Text("FadeText").Text = (int)fade.Value + "%";
+            if (loading) return;
+            set.Opacity = (int)fade.Value; Win.Fade(hwnd, set.Opacity);
+            if (Mouse.LeftButton != MouseButtonState.Pressed) SaveSettings(); // with the keyboard; a drag saves once, at its end
+        };
+        fade.PreviewMouseLeftButtonUp += (s, e) => SaveSettings();
         var start = Get<CheckBox>("Startup");
         start.Click += (s, e) =>
         {
@@ -253,7 +282,9 @@ class App
             target = Win.IsTarget(front) ? front : IntPtr.Zero;
             filter = ""; // every opening starts with everything, so nothing seems to be missing
             Show(vault != null ? "List" : File.Exists(VaultPath) ? "Unlock" : "Setup");
-            Win.Place(hwnd, front == IntPtr.Zero ? Win.GetForegroundWindow() : front);
+            IntPtr near = front == IntPtr.Zero ? Win.GetForegroundWindow() : front;
+            Win.Place(hwnd, near, set.Left, set.Top); Fit(); Win.Place(hwnd, near, set.Left, set.Top); // the screen it lands on limits its height
+            if (set.Height == 0) Win.Lift(hwnd); // it may be taller now than when the user put it there
             Rise();
             win.Show();
         }
@@ -311,13 +342,13 @@ class App
         bool open = vault != null, sub = open && v != "List";
         Get<Button>("BackBtn").Visibility = sub ? Visibility.Visible : Visibility.Collapsed;
         ((UIElement)win.FindName("Logo")).Visibility = sub ? Visibility.Collapsed : Visibility.Visible;
-        Get<Border>("Bar").Visibility = v == "List" ? Visibility.Collapsed : Visibility.Visible; // the list starts with the search line
+        Get<Border>("Bar").Visibility = v == "List" && !set.Professional ? Visibility.Collapsed : Visibility.Visible; // there the painting is the top
         Text("Head").Text = v == "Settings" ? "Settings" : v == "Setup" && open ? "Master login" : "GhostKey";
 
         if (!set.Professional)
         {
             Paint();
-            Get<StackPanel>("SetupView").Margin = new Thickness(28, open ? 60 : 112, 28, 44);
+            Get<ScrollViewer>("SetupView").Margin = new Thickness(0, open ? 60 : 112, 12, 44);
         }
 
         if (v == "Setup")
@@ -332,19 +363,98 @@ class App
         if (v == "Unlock") { Text("UnlockErr").Text = ""; Box("User").Text = set.User ?? ""; }
         if (v == "List") { Fill(); Status(); }
         if (v == "Settings") LoadSettings();
+        var page = win.FindName(v + "View") as ScrollViewer; if (page != null) page.ScrollToTop();
         Fit();
         if (win.IsVisible) FocusFirst();
     }
 
-    /// The list shows up to 9 rows, then scrolls. Every other view is as tall as what is in it.
+    /// Until the user drags an edge, the list shows up to 9 rows, then scrolls, and every other view is as tall as what is in it.
     void Fit()
     {
-        if (view == null) return;
+        if (view == null || moving) return;
+        Win.RECT work = Win.Work(hwnd), was = Win.Rect(hwnd); double dpi = VisualTreeHelper.GetDpi(win).DpiScaleX, most = (work.B - work.T) / dpi;
+        win.Width = set.Width > 0 ? Math.Min(set.Width, Math.Min(Widest(), (work.R - work.L) / dpi)) : natural;
+        Zoom();
+        if (set.Height > 0) { win.Height = Math.Min(most, Math.Max(Least(), set.Height)); return; }
         var v = (FrameworkElement)win.FindName(view + "View");
         if (view != "List") v.Measure(new Size(win.Width, double.PositiveInfinity));
         Func<string, double> size = k => (double)win.FindResource(k);
         int rows = vault == null ? 0 : vault.Entries.Count; // not the search result, so the window holds still while typing
-        win.Height = view == "List" ? (rows == 0 ? size("EmptyHeight") : size("ListFrame") + size("RowHeight") * Math.Max(3, Math.Min(9, rows))) : Get<Border>("Bar").Height + Math.Ceiling(v.DesiredSize.Height);
+        win.Height = Math.Min(most, view == "List" ? (rows == 0 ? size("EmptyHeight") : size("ListFrame") + size("RowHeight") * Math.Max(3, Math.Min(9, rows))) : Get<Border>("Bar").Height + Math.Ceiling(v.DesiredSize.Height));
+        v.InvalidateMeasure(); // it was measured with endless room; if it has to scroll, it needs the real height
+        if (win.IsVisible && Win.Rect(hwnd).B > was.B) Win.Lift(hwnd);
+    }
+
+    // ---- moving and resizing by hand
+
+    /// The shortest window that still shows the top, two rows and the bottom.
+    double Least() { return ((double)win.FindResource("ListFrame") + 2 * (double)win.FindResource("RowHeight")) * zoom; }
+
+    /// Fantasy gets taller as it gets wider, so the screen's height limits its width.
+    double Widest()
+    {
+        var work = Win.Work(hwnd);
+        return set.Professional ? double.PositiveInfinity : natural * (work.B - work.T) / VisualTreeHelper.GetDpi(win).DpiScaleX / (Least() / zoom);
+    }
+
+    /// Fantasy is a painting, so all of it grows and shrinks with the width. Professional only shrinks; a wider window gives its lines more room.
+    void Zoom()
+    {
+        double z = win.Width / natural; if (set.Professional) z = Math.Min(1, z);
+        if (z == zoom && ((FrameworkElement)win.Content).LayoutTransform is ScaleTransform) return;
+        zoom = z;
+        var root = (FrameworkElement)win.Content;
+        root.LayoutTransform = new ScaleTransform(z, z);
+        TextOptions.SetTextFormattingMode(root, z == 1 ? TextFormattingMode.Display : TextFormattingMode.Ideal); // Display is only sharp at its own size
+    }
+
+    /// Reads the pictures again at the size they are now shown.
+    void Repaint() { if (set.Professional || view == null) return; art.Clear(); win.Resources["Wood"] = Art("wood"); Paint(); }
+
+    void ResetFrame()
+    {
+        set.Width = set.Height = 0; set.Left = set.Top = null; set.Opacity = 100;
+        SaveSettings();
+        Win.Fade(hwnd, 100);
+        if (view == "Settings") LoadSettings();
+        Fit(); Repaint();
+        if (win.IsVisible) Win.Place(hwnd, hwnd, null, null);
+    }
+
+    void Edges() { HwndSource.FromHwnd(hwnd).AddHook(Frame); Win.Sizable(hwnd); Win.Fade(hwnd, set.Opacity); }
+
+    /// The window has no Windows border, so this gives it edges to drag and remembers what the user did with them.
+    IntPtr Frame(IntPtr h, int message, IntPtr w, IntPtr l, ref bool done)
+    {
+        if (message == 0x83 && w != IntPtr.Zero) done = true; // WM_NCCALCSIZE: the sizable style must not draw a border
+        else if (message == 0x84) // WM_NCHITTEST
+        {
+            int at = (int)l.ToInt64(), edge = Win.Edge(h, (short)at, (short)(at >> 16), (int)(6 * VisualTreeHelper.GetDpi(win).DpiScaleX));
+            if (edge != 0) { done = true; return (IntPtr)edge; }
+        }
+        else if (message == 0x231) { moving = true; sized = false; before = Win.Rect(h); } // WM_ENTERSIZEMOVE
+        else if (message == 0x214) // WM_SIZING: not smaller than is usable
+        {
+            sized = true;
+            var r = (Win.RECT)Marshal.PtrToStructure(l, typeof(Win.RECT));
+            int side = (int)w.ToInt64(); double dpi = VisualTreeHelper.GetDpi(win).DpiScaleX; // side: 1 left, 2 right, 3 top, 6 bottom, corners are sums
+            int width = (int)Math.Max(300 * dpi, Math.Min(r.R - r.L, Widest() * dpi)); double z = width / dpi / natural;
+            int height = Math.Max(r.B - r.T, (int)Math.Ceiling(Least() / zoom * (set.Professional ? Math.Min(1, z) : z) * dpi));
+            if (side == 1 || side == 4 || side == 7) r.L = r.R - width; else r.R = r.L + width;
+            if (side >= 3 && side <= 5) r.T = r.B - height; else r.B = r.T + height;
+            Marshal.StructureToPtr(r, l, false);
+            done = true; return (IntPtr)1;
+        }
+        else if (message == 0x232) // WM_EXITSIZEMOVE
+        {
+            moving = false;
+            var r = Win.Rect(h); double dpi = VisualTreeHelper.GetDpi(win).DpiScaleX; bool moved = r.L != before.L || r.T != before.T;
+            if (sized) { set.Width = (r.R - r.L) / dpi; set.Height = (r.B - r.T) / dpi; Repaint(); }
+            if (moved) { set.Left = r.L; set.Top = r.T; }
+            if (sized || moved) SaveSettings();
+            else Fit(); // a message may have changed the height during the drag
+        }
+        return IntPtr.Zero;
     }
 
     /// Fades the content in as the pop-up opens. Hiding never waits for it.
@@ -655,7 +765,8 @@ class App
         int i = Array.IndexOf(Kinds, k);
         Text("Head").Text = (editing == null ? "Add " : "Edit ") + new[] { "login", "card", "Wi-Fi", "note" }[i];
         Action<string, bool> show = (n, on) => ((UIElement)win.FindName(n)).Visibility = on ? Visibility.Visible : Visibility.Collapsed;
-        show("UserRow", k == "" || k == "Card"); show("SecretRow", k != "Note"); show("MakeRow", k == "" || k == "Wifi"); show("CardRow", k == "Card"); show("NoteRow", k == "Note");
+        show("UserRow", k == "" || k == "Card"); show("SecretRow", k != "Note"); show("MakeRow", k == "" || k == "Wifi"); show("CardRow", k == "Card"); show("NoteRow", k == "Note" || editing != null && !string.IsNullOrEmpty(editing.Note)); // an imported login can have a note
+        Box("ENote").Height = k == "Note" ? 180 : 76;
         Action<string, Control, string> name = (label, box, t) => { Text(label).Text = t; System.Windows.Automation.AutomationProperties.SetName(box, t); };
         name("CTitle", Box("ETitle"), new[] { "Site or app", "Label", "Network name", "Title" }[i] + ", optional");
         name("CUser", Box("EUser"), (k == "Card" ? "Name on card" : "Username or email") + ", optional");
@@ -699,7 +810,8 @@ class App
         if (kind == "Note") e.Note = Box("ENote").Text; else e.Password = Secret("EPw");
         if (kind == "" || kind == "Card") e.User = Box("EUser").Text.Trim();
         if (kind == "Card") { e.Password = e.Password.Trim(); e.Expiry = Box("EExpiry").Text.Trim(); e.Code = Secret("ECode").Trim(); }
-        if (string.IsNullOrEmpty(e.Password + e.Note)) { Text("EditErr").Text = kind == "Note" ? "Write the note." : kind == "Card" ? "Enter the card number." : "Enter the password."; return; }
+        if (kind != "Note" && Box("ENote").Text.Trim() != "" && Get<StackPanel>("NoteRow").Visibility == Visibility.Visible) e.Note = Box("ENote").Text;
+        if (string.IsNullOrEmpty(kind == "Note" ? e.Note : e.Password)) { Text("EditErr").Text = kind == "Note" ? "Write the note." : kind == "Card" ? "Enter the card number." : "Enter the password."; return; }
         if (e.Title == "") // "Password 1", or the next free number
         {
             string word = kind == "" ? "Password" : kind == "Wifi" ? "Wi-Fi" : kind;
@@ -792,6 +904,43 @@ class App
         Backup();
     }
 
+    // ---- importing
+
+    void ChooseImport()
+    {
+        string path;
+        using (var d = new System.Windows.Forms.OpenFileDialog { Title = "Choose the password file you exported", Filter = "Password export (*.csv)|*.csv" })
+        {
+            if (d.ShowDialog(new Owner { Handle = hwnd }) != System.Windows.Forms.DialogResult.OK || vault == null) return; // it may have locked meanwhile
+            path = d.FileName;
+        }
+        lastUse = DateTime.UtcNow;
+        if (!Import(path)) return;
+        string all = Text("ImportNote").Text;
+        if (MessageBox.Show(win, all + "\n\n" + Path.GetFileName(path) + " still shows every password to anyone who opens it. Delete that file for good now?", "GhostKey", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
+        try { File.Delete(path); ImportNote(all + " The exported file is deleted."); }
+        catch (Exception x) { ImportNote("The exported file could not be deleted. " + x.Message, true); }
+    }
+
+    bool Import(string path)
+    {
+        int same, empty; List<Entry> found;
+        try { found = Vault.Import(File.ReadAllText(path), vault.Entries, out same, out empty); }
+        catch (Exception x) { ImportNote("Nothing was imported. " + x.Message, true); return false; }
+        try { if (found.Count > 0) vault.Save(vault.Entries.Concat(found).ToList()); }
+        catch (Exception x) { ImportNote("Nothing was imported. " + Explain(x), true); return false; }
+        ImportNote("Imported " + found.Count + "." + (same > 0 ? " Already here: " + same + "." : "") + (empty > 0 ? " Left out because they have no password: " + empty + "." : ""));
+        Backup();
+        return true;
+    }
+
+    void ImportNote(string text, bool problem = false)
+    {
+        var n = Text("ImportNote");
+        n.SetResourceReference(TextBlock.ForegroundProperty, problem ? "Bad" : "Muted");
+        n.Text = text;
+    }
+
     // ---- settings
 
     static Hotkey With(Hotkey k, int presses) { return new Hotkey { Vk = k.Vk, Scan = k.Scan, Ext = k.Ext, Mods = k.Mods, Presses = presses }; }
@@ -804,7 +953,9 @@ class App
         foreach (RadioButton r in Get<StackPanel>("Look").Children) r.IsChecked = (string)r.Tag == (set.Professional ? "Professional" : "Fantasy");
         foreach (RadioButton r in Get<StackPanel>("Fill").Children) r.IsChecked = (string)r.Tag == set.Fill.ToString();
         Get<CheckBox>("Dark").IsChecked = set.Dark;
+        Get<Slider>("Fade").Value = set.Opacity; Text("FadeText").Text = set.Opacity + "%";
         BackupRow();
+        ImportNote("From Chrome, Edge, Firefox or another password manager: export your passwords there as a CSV file, then choose it here.");
         using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) Get<CheckBox>("Startup").IsChecked = k != null && RunCommand.Equals(k.GetValue("GhostKey") as string, StringComparison.OrdinalIgnoreCase);
         var v = Assembly.GetExecutingAssembly().GetName().Version;
         Text("About").Text = string.Format("GhostKey {0}.{1}.{2}.{3:00}  ·  Created by Wahaj x Sameer", v.Major, v.Minor, v.Build, v.Revision);
@@ -882,7 +1033,7 @@ class App
     ImageSource Art(string name)
     {
         name = (set.Dark ? "night-" : "dawn-") + name + ".png";
-        int width = (int)Math.Min(920, Math.Ceiling(460 * VisualTreeHelper.GetDpi(win).DpiScaleX)); // no larger than this screen shows it: the pictures are most of the app's memory
+        int width = (int)Math.Min(920, Math.Ceiling(460 * zoom * VisualTreeHelper.GetDpi(win).DpiScaleX)); // no larger than this screen shows it: the pictures are most of the app's memory
         ImageSource known; if (art.TryGetValue(name + width, out known)) return known;
         using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream(name))
         {

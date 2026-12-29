@@ -16,6 +16,7 @@ static class Tests
         string dir = Path.Combine(Path.GetTempPath(), "ghostkey-test-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
         try { VaultTests(Path.Combine(dir, "vault.ghost")); BackupTests(Directory.CreateDirectory(Path.Combine(dir, "copies")).FullName); } finally { Directory.Delete(dir, true); }
+        ImportTests();
         if (args.Length == 0) TapTests();
         Console.WriteLine("OK, " + n + " checks");
     }
@@ -102,6 +103,33 @@ static class Tests
         Ok(Vault.Make(32, false).All(char.IsLetterOrDigit) && Vault.Make(32, false).Length == 32, "no symbols when not wanted");
         var each = string.Concat(Enumerable.Range(0, 2000).Select(i => Vault.Make(32, true))).GroupBy(c => c).Select(g => g.Count()).ToList();
         Ok(each.Count == 70 && each.Min() > 700 && each.Max() < 1130, "all characters are about equally likely");
+    }
+
+    static void ImportTests()
+    {
+        int same, empty; var none = new List<Entry>();
+        // Chrome, Edge and passwords.google.com. The password has a comma, quotes, spaces at both ends and Arabic in it.
+        string chrome = "name,url,username,password,note\r\nexample.com,https://www.example.com/login,sam@x,\" a,\"\"b\"\" \u0645\u0631 \",\r\nMy bank,https://bank.example/in,77,p2,\"line 1\r\nline 2\"\r\n,android://hash@com.shop.app/,sam,p3,\r\nold.example,https://old.example/,sam,,\r\n";
+        var l = Vault.Import(chrome, none, out same, out empty);
+        Ok(l.Count == 3 && same == 0 && empty == 1, "chrome rows, one without a password");
+        Ok(l[0].Title == "example.com" && l[0].User == "sam@x" && l[0].Password == " a,\"b\" \u0645\u0631 " && l[0].Note == null && l[0].Kind == "", "password kept exactly");
+        Ok(l[1].Note == "line 1\r\nline 2\r\nhttps://bank.example/in", "note with a line break, and the address when the name doesn't show it");
+        Ok(l[2].Title == "com.shop.app", "no name: named after the site");
+        Ok(Vault.Import(chrome, l, out same, out empty).Count == 0 && same == 3, "importing again adds nothing");
+        Ok(Vault.Import(chrome + "example.com,https://www.example.com/login,sam@x,other,", l, out same, out empty).Single().Password == "other", "a different password for the same login is kept, last line without an end");
+        l = Vault.Import("\"url\",\"username\",\"password\",\"httpRealm\",\"guid\"\n\"https://a.example\",\"u\",\"\"\"\",\"\",\"{1}\"\n\n", none, out same, out empty);
+        Ok(l.Single().Title == "a.example" && l[0].Password == "\"", "firefox, a password that is one quote");
+        l = Vault.Import("folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\nWork,1,login,Git,,recovery: 1234,0,https://git.example,dev,pw,SEED\n,,note,Door,code 0000,,0,,,,\n", none, out same, out empty);
+        Ok(l[0].Folder == "Work" && l[0].Favorite && l[0].Note == "fields: recovery: 1234\r\nlogin_totp: SEED\r\nhttps://git.example" && l[1].Kind == "Note" && l[1].Note == "code 0000" && l[1].Password == null, "bitwarden folder, favorite, key and secure note");
+        l = Vault.Import("\"Account\",\"Login Name\",\"Password\",\"Web Site\",\"Comments\"\r\n\"Kee\",\"k\",\"ab\\\"c\\\\d\",\"\",\"\"\r\n", none, out same, out empty);
+        Ok(l.Single().Password == "ab\"c\\d", "keepass writes quotes and backslashes its own way");
+        Ok(Vault.Import("name,password\nx,\"a\\\"", none, out same, out empty).Single().Password == "a\\", "elsewhere a backslash is just a backslash");
+        l = Vault.Import("name,url,email,username,password,note,totp\nP,,me@mail,nick,pw,,\n", none, out same, out empty);
+        Ok(l[0].User == "nick" && l[0].Note == "email: me@mail", "a second login name is kept");
+        l = Vault.Import("name,url,username,password,note,cardholdername,cardnumber,cvc,expirydate,type\nVisa,,,,,Sam,4111111111111111,123,08/29,credit_card\n", none, out same, out empty);
+        Ok(l.Single().Kind == "Card" && l[0].Password == "4111111111111111" && l[0].Code == "123" && l[0].Expiry == "08/29" && l[0].User == "Sam" && l[0].Note == null, "nordpass card");
+        foreach (var bad in new[] { "", "a,b\n1,2", "name,password\nx,\"cut" })
+            try { Vault.Import(bad, none, out same, out empty); Ok(false, "accepted a file that is not an export"); } catch (FormatException) { n++; }
     }
 
     static void TapTests()

@@ -105,6 +105,11 @@
     <Style TargetType="ScrollBar"><Setter Property="Width" Value="10"/><Setter Property="MinWidth" Value="0"/><Setter Property="Background" Value="Transparent"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ScrollBar">
       <Track x:Name="PART_Track" IsDirectionReversed="True"><Track.Resources><sys:Double x:Key="{x:Static SystemParameters.VerticalScrollBarButtonHeightKey}">64</sys:Double></Track.Resources><!-- WPF makes half of this the shortest thumb --><Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType="Thumb"><Border Background="Transparent"><Border CornerRadius="2" Margin="3,1" Background="{DynamicResource Edge}"/></Border></ControlTemplate></Thumb.Template></Thumb></Track.Thumb></Track>
     </ControlTemplate></Setter.Value></Setter></Style>
+    <Style TargetType="Slider"><Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Slider">
+      <Grid Height="24" Background="Transparent"><Border Height="4" CornerRadius="2" Background="{DynamicResource Edge}" Opacity="0.5"/>
+        <Track x:Name="PART_Track"><Track.DecreaseRepeatButton><RepeatButton Command="Slider.DecreaseLarge" Focusable="False"><RepeatButton.Template><ControlTemplate TargetType="RepeatButton"><Border Background="Transparent"><Border Height="4" CornerRadius="2" Background="{DynamicResource Accent}"/></Border></ControlTemplate></RepeatButton.Template></RepeatButton></Track.DecreaseRepeatButton>
+          <Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType="Thumb"><Ellipse Width="16" Height="16" Fill="{DynamicResource Accent}" Stroke="{DynamicResource Page}" StrokeThickness="2"/></ControlTemplate></Thumb.Template></Thumb></Track.Thumb></Track></Grid></ControlTemplate></Setter.Value></Setter></Style>
+    <Style x:Key="Scroll" TargetType="ScrollViewer"><Setter Property="VerticalScrollBarVisibility" Value="Auto"/><Setter Property="Focusable" Value="False"/><Setter Property="Visibility" Value="Collapsed"/></Style>
     <Style TargetType="ToolTip"><Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="FontSize" Value="12"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ToolTip">
       <Border CornerRadius="4" Padding="8,4" Background="{DynamicResource Panel}" BorderBrush="{DynamicResource Edge}" BorderThickness="1"><ContentPresenter/></Border></ControlTemplate></Setter.Value></Setter></Style>
     <Style TargetType="ContextMenu"><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ContextMenu">
@@ -159,7 +164,7 @@
 
     <Grid x:Name="Views" Grid.Row="1">
     <!-- Master credentials: first run, and changing them later -->
-    <StackPanel x:Name="SetupView" Margin="28,112,28,44" Visibility="Collapsed">
+    <ScrollViewer x:Name="SetupView" Style="{StaticResource Scroll}" Margin="0,112,12,44"><StackPanel Margin="28,0,16,0">
       <TextBlock x:Name="SetupTitle" Style="{StaticResource H}" Text="Create your master login"/>
       <TextBlock x:Name="SetupHint" Margin="0,4,0,4" TextWrapping="Wrap" Foreground="{DynamicResource Muted}" Text="It encrypts everything you save. No one can recover it if you forget."/>
       <StackPanel x:Name="CurrentRow"><TextBlock Style="{StaticResource Cap}" Text="Current master password"/><PasswordBox x:Name="CurrentPw" AutomationProperties.Name="Current master password"/></StackPanel>
@@ -171,9 +176,9 @@
       <TextBlock Style="{StaticResource Cap}" Text="Repeat master password"/><PasswordBox x:Name="NewPw2" AutomationProperties.Name="Repeat master password"/>
       <TextBlock x:Name="SetupErr" Style="{StaticResource Err}"/>
       <Button x:Name="SetupBtn" Style="{StaticResource Primary}" HorizontalAlignment="Right" Content="Create vault"/>
-    </StackPanel>
+    </StackPanel></ScrollViewer>
 
-    <StackPanel x:Name="UnlockView" Margin="28,166,28,40" Visibility="Collapsed">
+    <ScrollViewer x:Name="UnlockView" Style="{StaticResource Scroll}" Margin="0,166,12,40"><StackPanel Margin="28,0,16,0">
       <TextBlock Style="{StaticResource H}" Text="Locked"/>
       <TextBlock Margin="0,2,0,2" Foreground="{DynamicResource Muted}" Text="The ghost is minding your keys."/>
       <TextBlock Style="{StaticResource Cap}" Text="Username"/><TextBox x:Name="User" AutomationProperties.Name="Username"/>
@@ -181,7 +186,7 @@
       <Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
         <PasswordBox x:Name="Pw" AutomationProperties.Name="Master password"/><Button x:Name="UnlockBtn" Grid.Column="1" Margin="8,0,0,0" Style="{StaticResource Primary}" Content="Unlock"/></Grid>
       <TextBlock x:Name="UnlockErr" Style="{StaticResource Err}" Margin="0,8,0,0"/>
-    </StackPanel>
+    </StackPanel></ScrollViewer>
 
     <Grid x:Name="ListView" Visibility="Collapsed">
       <Grid.RowDefinitions><RowDefinition Height="168"/><RowDefinition/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
@@ -230,7 +235,7 @@
         <TextBlock x:Name="Status" FontSize="12" Foreground="{DynamicResource Muted}" VerticalAlignment="Center" TextWrapping="Wrap" MaxHeight="48" TextTrimming="CharacterEllipsis" AutomationProperties.LiveSetting="Polite"/></DockPanel></Border>
     </Grid>
 
-    <StackPanel x:Name="EditView" Margin="28,58,28,44" Visibility="Collapsed">
+    <ScrollViewer x:Name="EditView" Style="{StaticResource Scroll}" Margin="0,58,12,44"><StackPanel Margin="28,0,16,0">
       <Border Style="{StaticResource Seg}" x:Name="KindRow" HorizontalAlignment="Left" Margin="0,4,0,8"><StackPanel x:Name="Kinds" Orientation="Horizontal"><RadioButton GroupName="i" Tag="" Content="Login" AutomationProperties.Name="Login"/><RadioButton GroupName="i" Tag="Card" Content="Card" AutomationProperties.Name="Card"/><RadioButton GroupName="i" Tag="Wifi" Content="Wi-Fi" AutomationProperties.Name="Wi-Fi"/><RadioButton GroupName="i" Tag="Note" Content="Note" AutomationProperties.Name="Note"/></StackPanel></Border>
       <TextBlock x:Name="CTitle" Style="{StaticResource Cap}" Margin="0,4,0,4"/><TextBox x:Name="ETitle"/>
       <StackPanel x:Name="UserRow"><TextBlock x:Name="CUser" Style="{StaticResource Cap}"/><TextBox x:Name="EUser"/></StackPanel>
@@ -251,9 +256,9 @@
       <TextBlock x:Name="EditErr" Style="{StaticResource Err}"/>
       <DockPanel LastChildFill="False"><Button x:Name="SaveBtn" DockPanel.Dock="Right" Style="{StaticResource Primary}" Content="Save"/>
         <Button x:Name="DelBtn" DockPanel.Dock="Left" Content="Delete" Foreground="{DynamicResource Bad}"/></DockPanel>
-    </StackPanel>
+    </StackPanel></ScrollViewer>
 
-    <StackPanel x:Name="SettingsView" Margin="28,52,28,42" Visibility="Collapsed">
+    <ScrollViewer x:Name="SettingsView" Style="{StaticResource Scroll}" Margin="0,52,12,42"><StackPanel Margin="28,0,16,0">
       <Grid MinHeight="42"><TextBlock Text="Hotkey" Style="{StaticResource Row}"/><Button x:Name="KeyBtn" MinWidth="112" MaxWidth="300" Padding="8,0" HorizontalAlignment="Right" ToolTip="Click, then press any key or combination"/></Grid>
       <Grid Height="40"><TextBlock Text="Press it" Style="{StaticResource Row}"/><Border Style="{StaticResource Seg}"><StackPanel x:Name="Presses" Orientation="Horizontal">
         <RadioButton GroupName="p" Tag="1" Content="Once" AutomationProperties.Name="Press once"/><RadioButton GroupName="p" Tag="2" Content="Twice" AutomationProperties.Name="Press twice"/><RadioButton GroupName="p" Tag="3" Content="3 times" AutomationProperties.Name="Press 3 times"/></StackPanel></Border></Grid>
@@ -271,7 +276,12 @@
       <Border Style="{StaticResource Rule}"/>
       <Grid Height="42"><TextBlock Text="Dark mode" Style="{StaticResource Row}"/><CheckBox x:Name="Dark" AutomationProperties.Name="Dark mode"/></Grid>
       <Border Style="{StaticResource Rule}"/>
+      <Grid Height="42"><TextBlock Text="Opacity" Style="{StaticResource Row}"/><StackPanel Orientation="Horizontal" HorizontalAlignment="Right"><TextBlock x:Name="FadeText" Margin="0,0,10,0" VerticalAlignment="Center" Foreground="{DynamicResource Muted}"/><Slider x:Name="Fade" Width="150" VerticalAlignment="Center" Minimum="30" Maximum="100" TickFrequency="5" IsSnapToTickEnabled="True" SmallChange="5" LargeChange="10" IsMoveToPointEnabled="True" AutomationProperties.Name="Opacity"/></StackPanel></Grid>
+      <Border Style="{StaticResource Rule}"/>
       <Grid Height="42"><TextBlock Text="Master login" Style="{StaticResource Row}"/><Button x:Name="MasterBtn" Content="Change" HorizontalAlignment="Right" MinWidth="80" AutomationProperties.Name="Change master login"/></Grid>
+      <Border Style="{StaticResource Rule}"/>
+      <Grid Height="42"><TextBlock Text="Import passwords" Style="{StaticResource Row}"/><Button x:Name="ImportBtn" Content="Choose file" HorizontalAlignment="Right" MinWidth="80" AutomationProperties.Name="Import passwords from a file"/></Grid>
+      <TextBlock x:Name="ImportNote" FontSize="12" TextWrapping="Wrap" Foreground="{DynamicResource Muted}" Margin="0,0,0,10" AutomationProperties.LiveSetting="Polite"/>
       <Border Style="{StaticResource Rule}"/>
       <Grid Height="42"><TextBlock Text="Vault file" Style="{StaticResource Row}"/><Button x:Name="FolderBtn" Content="Show" HorizontalAlignment="Right" MinWidth="80" ToolTip="Shows vault.ghost, the encrypted file with everything in it" AutomationProperties.Name="Show vault file"/></Grid>
       <Border Style="{StaticResource Rule}"/>
@@ -279,7 +289,7 @@
       <TextBlock x:Name="BackupNote" FontSize="12" TextWrapping="Wrap" Foreground="{DynamicResource Muted}" Margin="0,0,0,10" AutomationProperties.LiveSetting="Polite"/>
       <Border Style="{StaticResource Rule}"/>
       <TextBlock x:Name="About" Margin="0,12,0,0" FontSize="12" Foreground="{DynamicResource Muted}"/>
-    </StackPanel>
+    </StackPanel></ScrollViewer>
     </Grid>
 
     <Grid Grid.RowSpan="2" Margin="6" IsHitTestVisible="False">

@@ -146,6 +146,64 @@ public class Vault
         }
     }
 
+    /// Reads the file that browsers and other password managers export. Leaves out what `have` already holds, and counts those and the rows with nothing to keep.
+    public static List<Entry> Import(string csv, List<Entry> have, out int same, out int empty)
+    {
+        // Bookkeeping of other programs. Any other column GhostKey has no box for goes into the note, because the user may delete the file afterwards.
+        const string dull = "|type|reprompt|archived|guid|httprealm|formactionorigin|timecreated|timelastused|timepasswordchanged|icon|last modified|created|createtime|modifytime|vault|";
+        var rows = Csv(csv, csv.StartsWith("\"Account\",\"Login Name\""));
+        var head = rows.Count == 0 ? new string[0] : rows[0].Select(h => h.Trim().ToLowerInvariant()).ToArray();
+        if (!head.Contains("password") && !head.Contains("login_password")) throw new FormatException("That file has no password column, so it isn't a password export.");
+        Func<Entry, string> id = e => string.Join("\0", e.Kind ?? "", e.Title, e.User, e.Password, e.Note);
+        var known = new HashSet<string>(have.Select(id));
+        var found = new List<Entry>(); same = empty = 0;
+        foreach (var r in rows.Skip(1).Where(r => r.Any(c => c.Trim() != "")))
+        {
+            var used = new HashSet<int>();
+            Func<string, string> get = names =>
+            {
+                foreach (int i in names.Split('|').Select(n => Array.IndexOf(head, n)).Where(i => i >= 0 && i < r.Length && r[i].Trim() != "")) { used.Add(i); return r[i]; }
+                return "";
+            };
+            string url = get("url|login_uri|web site|website").Trim(), host = url, card = get("cardnumber").Trim();
+            Uri u; if (Uri.TryCreate(url, UriKind.Absolute, out u) && u.Host != "") host = u.Host;
+            if (host.StartsWith("www.")) host = host.Substring(4);
+            var e = new Entry { Title = get("name|title|account").Trim(), Kind = "", Password = get("password|login_password"), Folder = get("folder|grouping|group").Trim(), Favorite = new[] { "1", "true" }.Contains(get("favorite|fav").Trim().ToLowerInvariant()) };
+            if (e.Password == "" && card != "") { e.Kind = "Card"; e.Password = card; e.User = get("cardholdername").Trim(); e.Expiry = get("expirydate").Trim(); e.Code = get("cvc").Trim(); }
+            else e.User = get("username|login_username|login name|login|email|user").Trim();
+            var notes = new List<string> { get("note|notes|extra|comments").Trim() };
+            for (int i = 0; i < r.Length; i++) if (r[i].Trim() != "" && !used.Contains(i) && (i >= head.Length || !dull.Contains("|" + head[i] + "|"))) notes.Add((i < head.Length ? head[i] : "more") + ": " + r[i].Trim());
+            if (e.Password == "")
+            {
+                if (notes.All(n => n == "")) { empty++; continue; }
+                e.Kind = "Note"; e.Password = null; notes.Insert(0, e.User); e.User = null;
+            }
+            if (e.Title != "" && e.Title.IndexOf(host, StringComparison.OrdinalIgnoreCase) < 0) notes.Add(url);
+            if (e.Title == "") e.Title = host == "" ? "Imported" : host;
+            e.Note = string.Join("\r\n", notes.Where(n => n != "")); if (e.Note == "") e.Note = null;
+            if (known.Add(id(e))) found.Add(e); else same++;
+        }
+        return found;
+    }
+
+    /// The rows of a CSV file. Quoted fields may hold commas, line breaks, and quotes written twice, or, from KeePass 1.x, after a backslash.
+    static List<string[]> Csv(string t, bool backslash)
+    {
+        var rows = new List<string[]>(); var row = new List<string>(); var f = new StringBuilder(); bool quoted = false;
+        for (int i = 0; i < t.Length; i++)
+        {
+            char c = t[i], next = i + 1 < t.Length ? t[i + 1] : '\0';
+            if (quoted && backslash && c == '\\') { f.Append(next); i++; }
+            else if (quoted) { if (c != '"') f.Append(c); else if (next == '"') { f.Append(c); i++; } else quoted = false; }
+            else if (c == '"' && f.Length == 0) quoted = true;
+            else if (c == ',' || c == '\n') { row.Add(f.ToString()); f.Clear(); if (c == '\n') { rows.Add(row.ToArray()); row.Clear(); } }
+            else if (c != '\r' || next != '\n') f.Append(c);
+        }
+        if (quoted) throw new FormatException("The file is cut off or damaged. Export it again.");
+        if (f.Length > 0 || row.Count > 0) { row.Add(f.ToString()); rows.Add(row.ToArray()); }
+        return rows;
+    }
+
     static byte[] Tail(byte[] f) { return f.Skip(f.Length - MacLen).ToArray(); }
 
     public bool Check(string user, string password)

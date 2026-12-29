@@ -33,6 +33,12 @@ static class Win
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int t, uint flags);
     [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr h, uint f);
     [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr m, ref MONITORINFO i);
+    [DllImport("comctl32.dll", EntryPoint = "#410")] static extern bool SetWindowSubclass(IntPtr h, SubclassProc proc, IntPtr id, IntPtr data);
+    [DllImport("comctl32.dll", EntryPoint = "#413")] static extern IntPtr DefSubclassProc(IntPtr h, int message, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromRect(ref RECT r, uint f);
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int i);
+    [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr h, int i, int v);
+    [DllImport("user32.dll")] static extern bool SetLayeredWindowAttributes(IntPtr h, uint key, byte alpha, uint flags);
     [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int a, ref int v, int size);
     [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
@@ -133,14 +139,74 @@ static class Win
     }
 
     /// Puts the window in the upper middle of the screen that `near` is on.
-    public static void Place(IntPtr h, IntPtr near)
+    public static void Place(IntPtr h, IntPtr near, int? left, int? top)
     {
         var i = new MONITORINFO { size = Marshal.SizeOf(typeof(MONITORINFO)) };
+        if (left != null && top != null)
+        {
+            RECT s = Rect(h), grip = new RECT { L = left.Value + 40, T = top.Value + 10, R = left.Value + s.R - s.L - 40, B = top.Value + 40 };
+            if (MonitorFromRect(ref grip, 0) != IntPtr.Zero) { SetWindowPos(h, IntPtr.Zero, left.Value, top.Value, 0, 0, 0x15); return; } // where the user put it, if its top can still be reached
+        }
         if (!GetMonitorInfo(MonitorFromWindow(near, 1), ref i)) return;
         SetWindowPos(h, IntPtr.Zero, i.work.L + 40, i.work.T + 40, 0, 0, 0x15); // first onto that screen, so its scaling applies
         RECT r; GetWindowRect(h, out r);
         SetWindowPos(h, IntPtr.Zero, i.work.L + (i.work.R - i.work.L - (r.R - r.L)) / 2, i.work.T + Math.Max(0, (i.work.B - i.work.T - (r.B - r.T)) / 4), 0, 0, 0x15);
     }
+
+    public static RECT Rect(IntPtr h) { RECT r; GetWindowRect(h, out r); return r; }
+
+    /// The part of the window's screen that the taskbar leaves free.
+    public static RECT Work(IntPtr h)
+    {
+        var i = new MONITORINFO { size = Marshal.SizeOf(typeof(MONITORINFO)) };
+        GetMonitorInfo(MonitorFromWindow(h, 1), ref i);
+        return i.work;
+    }
+
+    /// Moves the window up if its bottom is below the screen.
+    public static void Lift(IntPtr h)
+    {
+        RECT r = Rect(h), w = Work(h);
+        if (r.B > w.B && r.T > w.T) SetWindowPos(h, IntPtr.Zero, r.L, Math.Max(w.T, w.B - (r.B - r.T)), 0, 0, 0x15);
+    }
+
+    /// Which edge or corner a point on the screen is on, as WM_NCHITTEST wants it; 0 for none.
+    public static int Edge(IntPtr h, int x, int y, int band)
+    {
+        RECT r = Rect(h);
+        int near = band * 2; // corners are easier to catch than edges
+        bool l = x < r.L + band, t = y < r.T + band, rt = x >= r.R - band, b = y >= r.B - band;
+        if (!l && !t && !rt && !b) return 0;
+        bool cl = x < r.L + near, ct = y < r.T + near, cr = x >= r.R - near, cb = y >= r.B - near;
+        return ct && cl ? 13 : ct && cr ? 14 : cb && cl ? 16 : cb && cr ? 17 : l ? 10 : rt ? 11 : t ? 12 : 15;
+    }
+
+    /// Windows ignores a drag on an edge unless the window has this style.
+    public static void Sizable(IntPtr h)
+    {
+        SetWindowSubclass(h, keep, (IntPtr)1, IntPtr.Zero);
+        SetWindowLong(h, -16, GetWindowLong(h, -16)); // keep() adds it
+        SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, 0x37);
+    }
+
+    /// Makes the whole window see-through. WPF's own way needs a kind of window that is slow to animate and has no shadow.
+    public static void Fade(IntPtr h, int percent)
+    {
+        see = percent < 100;
+        SetWindowLong(h, -20, GetWindowLong(h, -20) & ~Layered); // keep() puts it back if wanted
+        if (percent < 100) SetLayeredWindowAttributes(h, 0, (byte)(percent * 255 / 100), 2);
+    }
+    const int Layered = 0x80000;
+    static bool see;
+    delegate IntPtr SubclassProc(IntPtr h, int message, IntPtr w, IntPtr l, IntPtr id, IntPtr data);
+    /// Runs after WPF whenever a style is being set (WM_STYLECHANGING). WPF takes the see-through style off every ordinary window; this puts it back.
+    static readonly SubclassProc keep = (h, message, w, l, id, data) =>
+    {
+        var result = DefSubclassProc(h, message, w, l);
+        if (message == 0x7C && w.ToInt64() == -20 && see) Marshal.WriteInt32(l, 4, Marshal.ReadInt32(l, 4) | Layered);
+        if (message == 0x7C && w.ToInt64() == -16) Marshal.WriteInt32(l, 4, Marshal.ReadInt32(l, 4) | 0x40000); // WS_THICKFRAME
+        return result;
+    };
 
     /// Types each field into the target, with Tab between them and Enter at the end if wanted.
     /// Stops at once if another window comes to the front. Returns null or what went wrong.
